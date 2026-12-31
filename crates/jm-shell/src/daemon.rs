@@ -100,13 +100,29 @@ pub fn http_post_json(
     token: &str,
     json_body: &str,
 ) -> Option<(u16, String)> {
+    http_post_json_timeout(origin, path, token, json_body, 5)
+}
+
+/// Same as `http_post_json` with a caller-chosen timeout (the AI
+/// gateway can take as long as the model does).
+pub fn http_post_json_timeout(
+    origin: &str,
+    path: &str,
+    token: &str,
+    json_body: &str,
+    timeout_secs: u64,
+) -> Option<(u16, String)> {
     let authority = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))?
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(authority).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(timeout_secs)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(timeout_secs)))
+        .ok()?;
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
          Content-Type: application/json\r\nAuthorization: Bearer {token}\r\n\

@@ -11,11 +11,15 @@
 // daemon injects window.__JM_APP__.token automatically.
 //   await base.kv.set("settings", { theme: "dark" });
 //   const settings = await base.kv.get("settings");
+//   const reply = await base.ai.chat([{ role: "user", content: "你好" }]);
+// AI: the model + API key live in the daemon config, never in the
+// app. The app manifest must declare the "ai.chat" permission.
 
 export function createClient({ baseUrl = "http://127.0.0.1:8787", project, token } = {}) {
   const authToken = token ?? globalThis.__JM_APP__?.token;
   if (!project) throw new Error("createClient: project is required");
-  const root = `${baseUrl.replace(/\/$/, "")}/api/projects/${encodeURIComponent(project)}`;
+  const origin = baseUrl.replace(/\/$/, "");
+  const root = `${origin}/api/projects/${encodeURIComponent(project)}`;
 
   async function request(path, options = {}) {
     const res = await fetch(`${root}${path}`, {
@@ -91,6 +95,42 @@ export function createClient({ baseUrl = "http://127.0.0.1:8787", project, token
           method: "POST",
           body: JSON.stringify({ name, data: dataUrl }),
         });
+      },
+    },
+    ai: {
+      /** {configured, model, base_url_origin, has_api_key, provider_hint} */
+      async status() {
+        const res = await fetch(`${origin}/api/ai/status`, {
+          headers: authToken ? { authorization: `Bearer ${authToken}` } : {},
+        });
+        if (!res.ok) throw new Error(`jm-daemon ai status ${res.status}: ${await res.text()}`);
+        return res.json();
+      },
+      /**
+       * Chat completion via the daemon AI gateway.
+       * messages: [{role: "system"|"user"|"assistant", content}]
+       * Returns the reply text. Throws with the daemon's explicit
+       * error when the model is not configured (503) or the app
+       * lacks the ai.chat permission (403).
+       */
+      async chat(messages, { temperature, maxTokens } = {}) {
+        const res = await fetch(`${origin}/api/ai/chat`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+          },
+          body: JSON.stringify({
+            messages,
+            ...(temperature !== undefined ? { temperature } : {}),
+            ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+          }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `jm-daemon ai chat ${res.status}`);
+        }
+        return (await res.json()).content;
       },
     },
   };

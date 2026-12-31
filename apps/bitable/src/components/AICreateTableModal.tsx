@@ -82,16 +82,18 @@ export function AICreateTableModal({
             <div className="rounded-lg bg-[#FFF5E5] border border-[#F08C00]/30 p-3.5 text-[12.5px] text-[#9A4E00] space-y-2">
               <div className="flex items-center gap-1.5 font-medium">
                 <AlertCircle className="w-4 h-4 shrink-0" />
-                尚未在服务端配置 OpenAI 兼容模型接口
+                底座 AI 网关尚未配置模型
               </div>
               <p className="leading-relaxed">
-                为保证密钥安全，模型地址与密钥仅通过服务端环境变量读取。请在 `.env` 中配置并重启服务（支持本地 Ollama、DeepSeek、SiliconFlow、OpenAI）：
+                为保证密钥安全，模型地址与密钥只存在 daemon 配置里、永不下发到页面。请在 daemon 数据目录的 ai.json 中填写（支持本地 Ollama、DeepSeek、SiliconFlow、OpenAI），改完即生效、无需重启：
               </p>
               <pre className="p-2.5 rounded bg-white/80 border border-[#F08C00]/20 font-mono text-[11.5px] text-[#1F2329] overflow-x-auto">
-{`# 示例：本地 Ollama（无需 API Key）
-AI_BASE_URL="http://localhost:11434/v1"
-AI_MODEL="qwen2.5:7b"
-AI_API_KEY=""`}
+{`// <daemon 数据目录>/ai.json（示例：本地 Ollama，无需 API Key）
+{
+  "base_url": "http://127.0.0.1:11434/v1",
+  "model": "qwen2.5:7b",
+  "api_key": ""
+}`}
               </pre>
             </div>
           )}

@@ -181,10 +181,13 @@ def main():
     sidebar_eval(
         "document.getElementById('instruction').value='帮我订机票';"
         "document.getElementById('send').click(); 'ok'")
+    # Unknown instruction goes to the AI gateway: with the mock
+    # model it is refused as unsupported; without a configured
+    # model the gateway 503 explains how to configure it.
     text = wait_for("unknown instruction",
-                    lambda: result_text() if "暂时无法理解" in result_text() else None)
-    assert "提取表格" in text, text
-    print("ok: instruction parser + supported-list hint")
+                    lambda: result_text() if ("不能订票" in result_text()
+                                              or "尚未配置" in result_text()) else None)
+    print("ok: instruction parser + AI gateway refusal")
 
     print("ALL AGENT CHECKS PASSED")
 

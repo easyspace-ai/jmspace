@@ -25,8 +25,9 @@ Daemon、只跑 Daemon 二进制在服务器（普通浏览器访问 APP）、
 当前阶段：**S0+S1 基础浏览器 + Daemon 通用能力（KV / collections
 文档 / files / 静态 APP 托管）+ 第一个真 APP「多维表格」+
 底座一体化（外壳自动拉起/守护 Daemon、APP 注册表、能力令牌
-鉴权与权限复检）**。后续切片：S2 Agent 经 CDP 操作标签页、
-S4 无头任务引擎、AI 网关。
+鉴权与权限复检）+ Agent 侧边栏经 CDP 操作标签页 + AI 网关
+（bitable AI 功能接回、侧边栏自然语言指令）**。后续切片：
+S4 无头任务引擎、JS 自定义路由/函数。
 
 ## 一体化运行（一条命令）
 
@@ -64,13 +65,39 @@ curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
 - **APP 能力令牌**：由主令牌 + app_id + manifest 权限集派生，
   daemon 托管 APP 的 index 页时注入 `window.__JM_APP__.token`；
   数据 API 每次复检：APP 令牌只能访问自己 project、只能用
-  manifest 声明的权限（`data.kv` / `data.collections` / `files`），
+  manifest 声明的权限（`data.kv` / `data.collections` / `files` /
+  `ai.chat`），
   越权 403，无/错令牌 401。文件 URL 可用 `?token=`（供 `<img>`）。
 - **Host 校验**：只接受 loopback 或 `--allowed-hosts a,b`
   （`JM_ALLOWED_HOSTS`）的 Host 头，防 DNS rebinding；数据 API
   不开 CORS。服务器部署到域名下时需配 `--allowed-hosts`。
 - **开发逃生口**：`--no-auth` 显式关闭鉴权（默认开，不要在
   部署环境使用）。
+
+### AI 网关
+
+模型配置只存在 daemon，密钥永不下发到页面。两种配法（环境变量优先，
+改文件即生效、无需重启 daemon）：
+
+```sh
+# 方式一：<data-dir>/ai.json（保持 0600；daemon 首次启动会生成 ai.example.json 参考）
+cat > jm-data/ai.json <<'EOF'
+{ "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "api_key": "", "timeout_secs": 60 }
+EOF
+chmod 600 jm-data/ai.json
+# 方式二：环境变量（云模型把 base_url/api_key 换成服务商的即可）
+JM_AI_BASE_URL=https://api.deepseek.com/v1 JM_AI_MODEL=deepseek-chat JM_AI_API_KEY=sk-... cargo run -p jm-daemon
+```
+
+- `GET /api/ai/status`：是否配置、模型名、来源 origin（不含密钥）。
+- `POST /api/ai/chat`：`{messages, temperature?, max_tokens?}` →
+  `{content, model}`，非流式；模型由 daemon 配置决定，调用方不能换。
+  未配置返回 503 并说明配法，上游超时 504、上游错误 502。
+- 权限：APP 令牌须在 manifest 声明 `ai.chat`，每次复检；主令牌全通。
+  SDK：`base.ai.chat(messages)` / `base.ai.status()`。
+- 侧边栏自然语言指令：已知句式本地解析不花模型调用；未知指令经
+  网关产出工具调用 JSON，严格校验后执行，写操作（点击/填写/保存）
+  先在侧边栏确认。
 
 ## 架构
 

@@ -5,7 +5,8 @@
   "name": "多维表格",
   "permissions": [
     "data.collections",
-    "files"
+    "files",
+    "ai.chat"
   ],
   "version": "0.1.0",
   "icon": "📊",

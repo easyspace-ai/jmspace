@@ -12,6 +12,15 @@
 //!   --allowed-hosts <a,b> JM_ALLOWED_HOSTS extra Host values to accept
 //!   --no-auth                             DISABLE auth (dev escape hatch)
 //!
+//! AI gateway: model config lives in `<data-dir>/ai.json`
+//! (`{"base_url","model","api_key","timeout_secs"}`, keep it 0600)
+//! or env JM_AI_BASE_URL / JM_AI_MODEL / JM_AI_API_KEY /
+//! JM_AI_TIMEOUT_SECS (env wins; AI_* names also accepted). Any
+//! OpenAI-compatible endpoint works, including local Ollama
+//! (http://127.0.0.1:11434/v1). The key never leaves the daemon:
+//! apps call POST /api/ai/chat with their capability token and
+//! must declare the `ai.chat` manifest permission.
+//!
 //! Capabilities: per-project KV, document collections, file storage,
 //! static app hosting (`/apps/<app_id>/` serves
 //! `<apps-dir>/<app_id>/dist/` with SPA fallback), and the app
@@ -43,9 +52,10 @@ use axum::{
     routing::{get, post},
 };
 use jm_contracts::{
-    ApiError, AppInfo, AppManifest, AppRegistryResponse, CollectionListResponse,
-    DocumentResponse, FileResponse, FileUploadRequest, HealthResponse, KvEntry, KvListResponse,
-    KvPutRequest, PROTOCOL_VERSION, normalize_permission, permission_granted, valid_project_id,
+    AiChatRequest, AiChatResponse, AiStatusResponse, ApiError, AppInfo, AppManifest,
+    AppRegistryResponse, CollectionListResponse, DocumentResponse, FileResponse,
+    FileUploadRequest, HealthResponse, KvEntry, KvListResponse, KvPutRequest, PROTOCOL_VERSION,
+    normalize_permission, permission_granted, valid_project_id,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -430,6 +440,300 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
         }
     }
     err(StatusCode::UNAUTHORIZED, "invalid token").into_response()
+}
+
+/// Who a request token belongs to.
+enum Caller {
+    Master,
+    App(AppManifest),
+    Invalid,
+}
+
+fn authenticate(state: &AppState, token: &str) -> Caller {
+    if token_eq(token, &state.auth.master_token) {
+        return Caller::Master;
+    }
+    for m in state.manifests() {
+        if token_eq(token, &app_token(&state.auth.master_token, &m)) {
+            return Caller::App(m);
+        }
+    }
+    Caller::Invalid
+}
+
+/// Auth + permission re-check for the AI gateway (`/api/ai/*`):
+/// master token, or an app token whose manifest declares `ai.chat`.
+/// Unlike data routes there is no project binding — the gateway is
+/// a shared base capability, gated purely by the permission.
+async fn ai_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if !state.auth.enabled {
+        return next.run(req).await;
+    }
+    let Some(token) = request_token(&req) else {
+        return err(StatusCode::UNAUTHORIZED, "missing capability token").into_response();
+    };
+    match authenticate(&state, &token) {
+        Caller::Master => next.run(req).await,
+        Caller::App(m) if permission_granted(&m.permissions, "ai.chat") => next.run(req).await,
+        Caller::App(_) => err(
+            StatusCode::FORBIDDEN,
+            "permission ai.chat not declared in app manifest",
+        )
+        .into_response(),
+        Caller::Invalid => err(StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI gateway: daemon-held model config, OpenAI-compatible upstream
+// ---------------------------------------------------------------------------
+
+struct AiConfig {
+    base_url: String,
+    model: String,
+    api_key: String,
+    timeout_secs: u64,
+}
+
+fn env_first(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|n| std::env::var(n).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+/// Load model config: `<data-dir>/ai.json` first, env overrides.
+/// Read per request so editing the file takes effect without a
+/// daemon restart. Returns None when base_url/model are missing
+/// or the base URL is not http(s).
+fn load_ai_config(data_dir: &std::path::Path) -> Option<AiConfig> {
+    let mut base_url = String::new();
+    let mut model = String::new();
+    let mut api_key = String::new();
+    let mut timeout_secs: u64 = 60;
+    if let Ok(raw) = std::fs::read_to_string(data_dir.join("ai.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let get = |k: &str| {
+                v.get(k)
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
+            base_url = get("base_url");
+            model = get("model");
+            api_key = get("api_key");
+            if let Some(t) = v.get("timeout_secs").and_then(|x| x.as_u64()) {
+                timeout_secs = t;
+            }
+        }
+    }
+    if let Some(v) = env_first(&["JM_AI_BASE_URL", "AI_BASE_URL"]) {
+        base_url = v;
+    }
+    if let Some(v) = env_first(&["JM_AI_MODEL", "AI_MODEL"]) {
+        model = v;
+    }
+    if let Some(v) = env_first(&["JM_AI_API_KEY", "AI_API_KEY"]) {
+        api_key = v;
+    }
+    if let Some(v) = env_first(&["JM_AI_TIMEOUT_SECS"]) {
+        if let Ok(t) = v.parse::<u64>() {
+            timeout_secs = t;
+        }
+    }
+    let base_url = base_url.trim_end_matches('/').to_string();
+    if model.is_empty()
+        || !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+    {
+        return None;
+    }
+    Some(AiConfig {
+        base_url,
+        model,
+        api_key,
+        timeout_secs: timeout_secs.clamp(5, 600),
+    })
+}
+
+fn ai_origin(base_url: &str) -> String {
+    let (scheme, rest) = base_url.split_once("://").unwrap_or(("http", base_url));
+    let host = rest.split('/').next().unwrap_or(rest);
+    // Strip any userinfo; origin must never carry credentials.
+    let host = host.rsplit('@').next().unwrap_or(host);
+    format!("{scheme}://{host}")
+}
+
+fn ai_provider_hint(origin: Option<&str>) -> String {
+    match origin {
+        None => "未配置".into(),
+        Some(o) if o.contains("11434") || o.contains("ollama") => "Ollama 本地模型".into(),
+        Some(o) if o.contains("deepseek") => "DeepSeek".into(),
+        Some(o) if o.contains("siliconflow") => "SiliconFlow".into(),
+        Some(o) if o.contains("openai.com") => "OpenAI".into(),
+        Some(_) => "OpenAI 兼容接口".into(),
+    }
+}
+
+async fn ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> {
+    match load_ai_config(&state.data_dir) {
+        Some(cfg) => {
+            let origin = ai_origin(&cfg.base_url);
+            Json(AiStatusResponse {
+                configured: true,
+                model: Some(cfg.model),
+                provider_hint: ai_provider_hint(Some(&origin)),
+                base_url_origin: Some(origin),
+                has_api_key: !cfg.api_key.is_empty(),
+            })
+        }
+        None => Json(AiStatusResponse {
+            configured: false,
+            model: None,
+            base_url_origin: None,
+            has_api_key: false,
+            provider_hint: ai_provider_hint(None),
+        }),
+    }
+}
+
+const AI_NOT_CONFIGURED: &str = "AI 网关尚未配置模型：请在 daemon 数据目录的 ai.json 填写 \
+    base_url/model/api_key，或设置环境变量 JM_AI_BASE_URL/JM_AI_MODEL/JM_AI_API_KEY 后重试\
+    （支持 OpenAI 兼容接口与本地 Ollama，如 http://127.0.0.1:11434/v1）";
+
+async fn ai_chat(
+    State(state): State<AppState>,
+    Json(req): Json<AiChatRequest>,
+) -> Result<Json<AiChatResponse>, (StatusCode, Json<ApiError>)> {
+    if req.messages.is_empty() || req.messages.len() > 64 {
+        return Err(err(StatusCode::BAD_REQUEST, "messages 数量须在 1..=64"));
+    }
+    let mut total_chars = 0usize;
+    for m in &req.messages {
+        if !matches!(m.role.as_str(), "system" | "user" | "assistant") {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "message role 只能是 system/user/assistant",
+            ));
+        }
+        let n = m.content.chars().count();
+        if n == 0 || n > 60_000 {
+            return Err(err(StatusCode::BAD_REQUEST, "message content 为空或过长"));
+        }
+        total_chars += n;
+    }
+    if total_chars > 120_000 {
+        return Err(err(StatusCode::BAD_REQUEST, "messages 总长超限"));
+    }
+    let temperature = req.temperature.unwrap_or(0.3);
+    if !(0.0..=2.0).contains(&temperature) {
+        return Err(err(StatusCode::BAD_REQUEST, "temperature 须在 0..=2"));
+    }
+    let max_tokens = req.max_tokens.unwrap_or(1024);
+    if max_tokens == 0 || max_tokens > 8192 {
+        return Err(err(StatusCode::BAD_REQUEST, "max_tokens 须在 1..=8192"));
+    }
+    let Some(cfg) = load_ai_config(&state.data_dir) else {
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, AI_NOT_CONFIGURED));
+    };
+    let model = cfg.model.clone();
+    let payload = serde_json::json!({
+        "model": cfg.model,
+        "messages": req.messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": false,
+    });
+    let result = tokio::task::spawn_blocking(move || ai_upstream(&cfg, &payload)).await;
+    match result {
+        Ok(Ok(content)) => Ok(Json(AiChatResponse { content, model })),
+        Ok(Err((status, msg))) => Err(err(status, &msg)),
+        Err(e) => Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("AI 网关内部错误：{e}"),
+        )),
+    }
+}
+
+/// Blocking upstream call (spawn_blocking). Errors are explicit:
+/// 504 on timeout, 502 on connect/upstream/parse failure. The API
+/// key is only ever sent to the configured upstream.
+fn ai_upstream(
+    cfg: &AiConfig,
+    payload: &serde_json::Value,
+) -> Result<String, (StatusCode, String)> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(cfg.timeout_secs)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let url = format!("{}/chat/completions", cfg.base_url);
+    let mut request = agent.post(&url).header("Content-Type", "application/json");
+    if !cfg.api_key.is_empty() {
+        request = request.header("Authorization", format!("Bearer {}", cfg.api_key));
+    }
+    let mut resp = request.send_json(payload).map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_ascii_lowercase().contains("timeout") || msg.contains("timed out") {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("AI 接口请求超时（{} 秒），请检查模型响应速度或网络", cfg.timeout_secs),
+            )
+        } else {
+            (StatusCode::BAD_GATEWAY, format!("无法连接 AI 服务：{msg}"))
+        }
+    })?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .unwrap_or_default();
+    if !(200..300).contains(&status) {
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| body.chars().take(240).collect());
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("AI 接口返回异常（HTTP {status}）：{detail}"),
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "AI 接口返回了无法解析的响应".to_string(),
+        )
+    })?;
+    let content = parsed
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"));
+    let text = match content {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        // Some providers return content as an array of parts.
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string(),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "AI 接口未返回有效文本内容".to_string(),
+        ));
+    }
+    Ok(text)
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -944,6 +1248,33 @@ fn config() -> Config {
 async fn main() {
     let cfg = config();
     let master_token = load_master_token(&cfg.data_dir);
+    // AI config discoverability: drop an example next to where the
+    // real ai.json goes, and warn if the real one is world-readable
+    // (it holds the API key).
+    let _ = std::fs::create_dir_all(&cfg.data_dir);
+    let example = cfg.data_dir.join("ai.example.json");
+    if !example.exists() {
+        let _ = std::fs::write(
+            &example,
+            "{\n  \"base_url\": \"http://127.0.0.1:11434/v1\",\n  \"model\": \"qwen2.5:7b\",\n  \"api_key\": \"\",\n  \"timeout_secs\": 60\n}\n",
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(cfg.data_dir.join("ai.json")) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                eprintln!(
+                    "warning: {} is group/world-readable; it holds the AI API key, chmod 600 it",
+                    cfg.data_dir.join("ai.json").display()
+                );
+            }
+        }
+    }
+    let ai_state = match load_ai_config(&cfg.data_dir) {
+        Some(ai) => format!("configured (model {})", ai.model),
+        None => "not configured".to_string(),
+    };
     let state = AppState {
         data_dir: cfg.data_dir.clone(),
         apps_dir: cfg.apps_dir.clone(),
@@ -975,10 +1306,18 @@ async fn main() {
             state.clone(),
             data_auth,
         ));
+    let ai = Router::new()
+        .route("/api/ai/status", get(ai_status))
+        .route("/api/ai/chat", post(ai_chat))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ai_auth,
+        ));
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/apps", get(app_registry))
         .merge(data)
+        .merge(ai)
         .route("/apps/{app}", get(app_root))
         .route("/apps/{app}/", get(app_root))
         .route("/apps/{app}/{*rest}", get(app_static))
@@ -991,12 +1330,13 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("bind {}: {e}", cfg.addr));
     println!(
-        "jm-daemon {} listening on http://{} (data dir: {}, apps dir: {}, auth: {})",
+        "jm-daemon {} listening on http://{} (data dir: {}, apps dir: {}, auth: {}, ai: {})",
         env!("CARGO_PKG_VERSION"),
         cfg.addr,
         cfg.data_dir.display(),
         cfg.apps_dir.display(),
-        if cfg.auth_enabled { "on" } else { "OFF (--no-auth)" }
+        if cfg.auth_enabled { "on" } else { "OFF (--no-auth)" },
+        ai_state
     );
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -1058,6 +1398,17 @@ mod tests {
         h.insert(header::HOST, "localhost:8787".parse().unwrap());
         assert!(host_allowed(&h, &[]));
         assert!(!host_allowed(&HeaderMap::new(), &[]));
+    }
+
+    #[test]
+    fn ai_origin_strips_path_and_userinfo() {
+        assert_eq!(ai_origin("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434");
+        assert_eq!(
+            ai_origin("https://user:secret@api.example.com/v1/"),
+            "https://api.example.com"
+        );
+        assert_eq!(ai_provider_hint(Some("http://127.0.0.1:11434")), "Ollama 本地模型");
+        assert_eq!(ai_provider_hint(None), "未配置");
     }
 
     #[test]

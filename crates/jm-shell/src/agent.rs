@@ -17,6 +17,13 @@
 //! over the bridge, the shell attaches the daemon master token
 //! (read from the local data dir, never exposed to any page) and
 //! POSTs a bitable base document to the collections API.
+//!
+//! Free-text instructions: known phrasings parse deterministically
+//! (no model call); anything else goes to the daemon AI gateway
+//! (master token, shell-side only) which must return one
+//! AgentToolCall JSON object, strictly validated before anything
+//! executes. Write tools (click/fill/save) from an instruction
+//! always ask for confirmation in the sidebar first.
 
 use cef::*;
 use jm_contracts::{AgentToolCall, AgentToolResult};
@@ -78,6 +85,180 @@ fn fail(tool: &str, tab_title: &str, tab_url: &str, error: String) {
         tab_title: tab_title.to_string(),
         tab_url: tab_url.to_string(),
     });
+}
+
+/// Free-text instruction entry point (UI thread). Deterministic
+/// phrasings never touch the model; unknown ones go to the AI
+/// gateway on a worker thread and come back via a UI task.
+pub fn run_instruction(text: &str) {
+    if let Some(call) = jm_contracts::parse_agent_instruction(text) {
+        confirm_or_run(call);
+        return;
+    }
+    let (tab_title, tab_url) = crate::active_tab_snapshot()
+        .map(|(_, title, url, _)| (title, url))
+        .unwrap_or_default();
+    let text = text.to_string();
+    std::thread::spawn(move || {
+        let result = llm_tool_call(&text, &tab_title, &tab_url);
+        post_resolved(result);
+    });
+}
+
+/// Write tools from an instruction need explicit sidebar
+/// confirmation; read tools run immediately.
+fn confirm_or_run(call: AgentToolCall) {
+    if call.is_write() {
+        push_result(&AgentToolResult {
+            tool: "confirm".to_string(),
+            ok: true,
+            data: serde_json::json!({
+                "description": call.describe(),
+                "call": serde_json::to_value(&call).unwrap_or(serde_json::Value::Null),
+            }),
+            error: String::new(),
+            tab_title: String::new(),
+            tab_url: String::new(),
+        });
+    } else {
+        run(call);
+    }
+}
+
+wrap_task! {
+    struct ResolvedTask {
+        result: std::sync::Arc<Mutex<Option<Result<AgentToolCall, String>>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(result) = self.result.lock().expect("resolved mutex").take() {
+                match result {
+                    Ok(call) => {
+                        // Visible log of what the model decided,
+                        // before the tool result replaces it.
+                        push_result(&AgentToolResult {
+                            tool: "instruction".to_string(),
+                            ok: true,
+                            data: serde_json::json!({
+                                "message": format!("AI 理解为：{}，执行中…", call.describe()),
+                            }),
+                            error: String::new(),
+                            tab_title: String::new(),
+                            tab_url: String::new(),
+                        });
+                        confirm_or_run(call);
+                    }
+                    Err(error) => push_result(&AgentToolResult {
+                        tool: "instruction".to_string(),
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        error,
+                        tab_title: String::new(),
+                        tab_url: String::new(),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+fn post_resolved(result: Result<AgentToolCall, String>) {
+    let mut task = ResolvedTask::new(std::sync::Arc::new(Mutex::new(Some(result))));
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+const LLM_SYSTEM_PROMPT: &str = "你是浏览器 Agent 的指令解析器。把用户指令转换成恰好一个工具调用 JSON 对象，只输出 JSON，不要解释、不要代码块。\n\
+可用工具：\n\
+- {\"tool\":\"extract_text\"} 提取当前页文本\n\
+- {\"tool\":\"extract_links\"} 提取当前页链接\n\
+- {\"tool\":\"extract_table\"} 提取当前页表格\n\
+- {\"tool\":\"screenshot\"} 截取当前页\n\
+- {\"tool\":\"click\",\"text\":\"元素可见文本\"} 或 {\"tool\":\"click\",\"selector\":\"CSS选择器\"}\n\
+- {\"tool\":\"fill\",\"selector\":\"CSS选择器\",\"value\":\"要填写的值\"}\n\
+- {\"tool\":\"save_to_bitable\",\"title\":\"标题\",\"rows\":[[\"列1\",\"列2\"]]} 仅当指令本身包含要保存的数据时使用；只是想保存页面内容时改用 extract_table 或 extract_text\n\
+如果指令无法用这些工具完成，输出 {\"tool\":\"unsupported\",\"reason\":\"简短原因\"}。";
+
+/// Ask the daemon AI gateway to turn an instruction into a tool
+/// call. Strictly validated; anything malformed is an error and
+/// nothing executes.
+fn llm_tool_call(text: &str, tab_title: &str, tab_url: &str) -> Result<AgentToolCall, String> {
+    let Some(token) = daemon::master_token() else {
+        return Err(
+            "无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），AI 理解不可用。\
+             可直接使用指令："
+                .to_string()
+                + &jm_contracts::AGENT_SUPPORTED_INSTRUCTIONS.join("、"),
+        );
+    };
+    let user = format!(
+        "当前标签页：{tab_title}（{tab_url}）\n用户指令：{text}"
+    );
+    let body = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 512,
+    });
+    let origin = daemon::origin();
+    let (status, resp_body) =
+        daemon::http_post_json_timeout(&origin, "/api/ai/chat", &token, &body.to_string(), 120)
+            .ok_or_else(|| "daemon 无响应，AI 理解失败".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(&resp_body).unwrap_or_default();
+    if status != 200 {
+        let detail = parsed
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or(&resp_body)
+            .to_string();
+        return Err(format!("AI 网关错误（HTTP {status}）：{detail}"));
+    }
+    let content = parsed
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    parse_llm_tool_call(&content)
+}
+
+/// Extract + strictly validate the tool-call JSON from model text.
+fn parse_llm_tool_call(content: &str) -> Result<AgentToolCall, String> {
+    let trimmed = content.trim();
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim_end_matches("```").trim())
+        .unwrap_or(trimmed);
+    let value: serde_json::Value = serde_json::from_str(candidate)
+        .or_else(|_| {
+            let start = candidate.find('{');
+            let end = candidate.rfind('}');
+            match (start, end) {
+                (Some(s), Some(e)) if e > s => serde_json::from_str(&candidate[s..=e]),
+                _ => Err(serde_json::Error::io(std::io::Error::other("no json"))),
+            }
+        })
+        .map_err(|_| {
+            format!(
+                "AI 返回的内容不是合法的工具调用 JSON，未执行。原文：{}",
+                content.chars().take(200).collect::<String>()
+            )
+        })?;
+    if value.get("tool").and_then(|t| t.as_str()) == Some("unsupported") {
+        let reason = value
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .unwrap_or("超出当前工具能力");
+        return Err(format!(
+            "AI 判断该指令无法用现有工具完成：{reason}。可直接使用指令：{}",
+            jm_contracts::AGENT_SUPPORTED_INSTRUCTIONS.join("、")
+        ));
+    }
+    jm_contracts::validate_agent_tool_call(&value)
+        .map_err(|e| format!("AI 产出的工具调用不合法，未执行：{e}"))
 }
 
 /// Entry point from the bridge. Runs on the UI thread.
@@ -502,6 +683,26 @@ mod tests {
         assert_eq!(doc["tables"][0]["records"].as_array().unwrap().len(), 2);
         let fid = doc["tables"][0]["fields"][1]["id"].as_str().unwrap();
         assert_eq!(doc["tables"][0]["records"][0]["values"][fid], "5");
+    }
+
+    #[test]
+    fn llm_tool_call_parsing_is_strict() {
+        assert!(matches!(
+            parse_llm_tool_call(r#"{"tool":"extract_table"}"#).unwrap(),
+            AgentToolCall::ExtractTable
+        ));
+        assert!(matches!(
+            parse_llm_tool_call("```json\n{\"tool\":\"click\",\"text\":\"登录\"}\n```").unwrap(),
+            AgentToolCall::Click { .. }
+        ));
+        // Illegal tool, prose, and unsupported are all refused.
+        assert!(parse_llm_tool_call(r#"{"tool":"run_shell","cmd":"id"}"#).is_err());
+        assert!(parse_llm_tool_call("好的，我来帮你提取表格").is_err());
+        assert!(parse_llm_tool_call(
+            r#"{"tool":"unsupported","reason":"不能订票"}"#
+        )
+        .is_err());
+        assert!(parse_llm_tool_call(r##"{"tool":"fill","selector":"#a"}"##).is_err());
     }
 
     #[test]

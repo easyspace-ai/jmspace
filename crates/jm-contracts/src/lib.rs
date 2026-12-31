@@ -45,6 +45,7 @@ pub fn normalize_permission(p: &str) -> String {
     match p.trim() {
         "kv" => "data.kv".to_string(),
         "collections" => "data.collections".to_string(),
+        "ai" => "ai.chat".to_string(),
         other => other.to_string(),
     }
 }
@@ -108,10 +109,11 @@ pub enum BridgeCommand {
     /// executes it over in-process CDP and pushes the result back
     /// into the sidebar. Web pages cannot send bridge commands.
     AgentTool { call: AgentToolCall },
-    /// Free-text instruction from the sidebar input. Parsed
-    /// deterministically for now (see `parse_agent_instruction`);
-    /// slice 3 replaces the parser with the LLM gateway, producing
-    /// the same `AgentToolCall` shape.
+    /// Free-text instruction from the sidebar input. Known phrasings
+    /// are parsed deterministically (see `parse_agent_instruction`)
+    /// without a model call; anything else goes through the daemon
+    /// AI gateway, which must produce the same `AgentToolCall` shape
+    /// (strictly validated by `validate_agent_tool_call`).
     AgentInstruction { text: String },
 }
 
@@ -186,6 +188,149 @@ impl AgentToolCall {
             AgentToolCall::Fill { .. } => "fill",
             AgentToolCall::SaveToBitable { .. } => "save_to_bitable",
         }
+    }
+}
+
+impl AgentToolCall {
+    /// Write tools change page/app state; the sidebar shows what
+    /// will happen and asks for confirmation before running them
+    /// when they come from a free-text instruction.
+    pub fn is_write(&self) -> bool {
+        matches!(
+            self,
+            AgentToolCall::Click { .. }
+                | AgentToolCall::Fill { .. }
+                | AgentToolCall::SaveToBitable { .. }
+        )
+    }
+
+    /// Human-readable one-liner for the confirmation prompt / log.
+    pub fn describe(&self) -> String {
+        match self {
+            AgentToolCall::ExtractText => "提取当前页文本".into(),
+            AgentToolCall::ExtractLinks => "提取当前页链接".into(),
+            AgentToolCall::ExtractTable => "提取当前页表格".into(),
+            AgentToolCall::Screenshot => "截取当前页截图".into(),
+            AgentToolCall::Click { selector, text } => match (selector, text) {
+                (Some(s), _) => format!("点击元素（选择器 {s}）"),
+                (_, Some(t)) => format!("点击「{t}」"),
+                _ => "点击元素".into(),
+            },
+            AgentToolCall::Fill { selector, value } => {
+                format!("填写 {selector} 为「{value}」")
+            }
+            AgentToolCall::SaveToBitable { title, rows, text, .. } => {
+                if rows.is_empty() {
+                    format!("把提取文本存入多维表格「{title}」（{} 字）", text.chars().count())
+                } else {
+                    format!("把 {} 行数据存入多维表格「{title}」", rows.len())
+                }
+            }
+        }
+    }
+}
+
+/// Strict validation of an untrusted tool-call JSON value (LLM
+/// output). Unknown tools, unknown fields, wrong types, empty
+/// required values and oversized payloads are all rejected; the
+/// caller must not execute anything on Err.
+pub fn validate_agent_tool_call(v: &serde_json::Value) -> Result<AgentToolCall, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "工具调用必须是 JSON 对象".to_string())?;
+    let tool = obj
+        .get("tool")
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| "缺少 tool 字段".to_string())?;
+    let allowed: &[&str] = match tool {
+        "extract_text" | "extract_links" | "extract_table" | "screenshot" => &["tool"],
+        "click" => &["tool", "selector", "text"],
+        "fill" => &["tool", "selector", "value"],
+        "save_to_bitable" => &["tool", "title", "source_url", "rows", "text"],
+        other => return Err(format!("未知工具「{other}」")),
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("工具 {tool} 不接受字段「{key}」"));
+        }
+    }
+    let opt_str = |key: &str, max: usize| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => {
+                if s.chars().count() > max {
+                    Err(format!("字段 {key} 过长"))
+                } else {
+                    Ok(Some(s.clone()))
+                }
+            }
+            Some(_) => Err(format!("字段 {key} 必须是字符串")),
+        }
+    };
+    let req_str = |key: &str, max: usize| -> Result<String, String> {
+        opt_str(key, max)?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("字段 {key} 不能为空"))
+    };
+    match tool {
+        "extract_text" => Ok(AgentToolCall::ExtractText),
+        "extract_links" => Ok(AgentToolCall::ExtractLinks),
+        "extract_table" => Ok(AgentToolCall::ExtractTable),
+        "screenshot" => Ok(AgentToolCall::Screenshot),
+        "click" => {
+            let selector = opt_str("selector", 500)?.filter(|s| !s.trim().is_empty());
+            let text = opt_str("text", 200)?.filter(|s| !s.trim().is_empty());
+            if selector.is_none() && text.is_none() {
+                return Err("click 需要 selector 或 text".into());
+            }
+            Ok(AgentToolCall::Click { selector, text })
+        }
+        "fill" => {
+            if !obj.contains_key("value") {
+                return Err("字段 value 不能为空".into());
+            }
+            Ok(AgentToolCall::Fill {
+                selector: req_str("selector", 500)?,
+                value: opt_str("value", 2000)?.unwrap_or_default(),
+            })
+        }
+        "save_to_bitable" => {
+            let rows = match obj.get("rows") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(rows)) => {
+                    if rows.len() > 1000 {
+                        return Err("rows 行数过多".into());
+                    }
+                    let mut out = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let cells = row
+                            .as_array()
+                            .ok_or_else(|| "rows 每行必须是数组".to_string())?;
+                        if cells.len() > 64 {
+                            return Err("rows 列数过多".into());
+                        }
+                        let mut line = Vec::with_capacity(cells.len());
+                        for cell in cells {
+                            line.push(
+                                cell.as_str()
+                                    .ok_or_else(|| "rows 单元格必须是字符串".to_string())?
+                                    .to_string(),
+                            );
+                        }
+                        out.push(line);
+                    }
+                    out
+                }
+                Some(_) => return Err("rows 必须是数组".into()),
+            };
+            Ok(AgentToolCall::SaveToBitable {
+                title: req_str("title", 200)?,
+                source_url: opt_str("source_url", 2000)?.unwrap_or_default(),
+                rows,
+                text: opt_str("text", 50000)?.unwrap_or_default(),
+            })
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -323,6 +468,45 @@ pub struct ApiError {
     pub error: String,
 }
 
+// ---------------------------------------------------------------------------
+// AI gateway (daemon-held model config; key never reaches pages)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiChatMessage {
+    /// "system" | "user" | "assistant"
+    pub role: String,
+    pub content: String,
+}
+
+/// `POST /api/ai/chat`. The model is chosen by daemon config, not
+/// the caller, so an app cannot silently switch to a pricier model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiChatRequest {
+    pub messages: Vec<AiChatMessage>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiChatResponse {
+    pub content: String,
+    pub model: String,
+}
+
+/// `GET /api/ai/status`. Never contains the API key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiStatusResponse {
+    pub configured: bool,
+    pub model: Option<String>,
+    /// Origin only (scheme://host:port), no path or credentials.
+    pub base_url_origin: Option<String>,
+    pub has_api_key: bool,
+    pub provider_hint: String,
+}
+
 /// Project ids become file names (one SQLite file per project),
 /// so keep them to a conservative charset.
 pub fn valid_project_id(id: &str) -> bool {
@@ -385,6 +569,34 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(cmd, BridgeCommand::AgentTool { .. }));
+    }
+
+    #[test]
+    fn agent_tool_call_validation() {
+        let ok = validate_agent_tool_call(&serde_json::json!({"tool":"extract_table"})).unwrap();
+        assert!(matches!(ok, AgentToolCall::ExtractTable));
+        assert!(!ok.is_write());
+        let ok = validate_agent_tool_call(
+            &serde_json::json!({"tool":"click","text":"登录"}),
+        )
+        .unwrap();
+        assert!(ok.is_write());
+        assert_eq!(ok.describe(), "点击「登录」");
+        // Unknown tool / field / wrong type / missing required: reject.
+        for bad in [
+            serde_json::json!({"tool":"run_shell","cmd":"rm -rf /"}),
+            serde_json::json!({"tool":"extract_text","url":"https://x"}),
+            serde_json::json!({"tool":"click"}),
+            serde_json::json!({"tool":"click","text":42}),
+            serde_json::json!({"tool":"fill","selector":"#a"}),
+            serde_json::json!({"tool":"fill","selector":"","value":"x"}),
+            serde_json::json!({"tool":"save_to_bitable","title":"t","rows":[[1]]}),
+            serde_json::json!("extract_table"),
+            serde_json::json!({}),
+        ] {
+            assert!(validate_agent_tool_call(&bad).is_err(), "should reject {bad}");
+        }
+        assert!(permission_granted(&["ai".into()], "ai.chat"));
     }
 
     #[test]

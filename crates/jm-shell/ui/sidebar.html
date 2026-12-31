@@ -46,6 +46,12 @@
   #result td, #result th { border: 1px solid #e8eaed; padding: 3px 7px; text-align: left; }
   #result img { max-width: 100%; border-radius: 6px; border: 1px solid #e8eaed; }
   #result a { color: #1a73e8; text-decoration: none; }
+  #result .confirm-actions { display: flex; gap: 8px; margin-top: 10px; }
+  #result .confirm-actions button {
+    height: 30px; padding: 0 14px; border-radius: 15px; font-size: 12px; cursor: pointer;
+    border: 1px solid #dadce0; background: #fff;
+  }
+  #result .confirm-actions button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
   footer { padding: 12px; border-top: 1px solid #e8eaed; display: flex; gap: 8px; }
   footer input {
     flex: 1; min-width: 0; height: 38px; border: 1px solid #dadce0; border-radius: 19px;
@@ -85,7 +91,7 @@
     <div id="result"><span class="status">打开一个网页后，用上方工具或下方指令操作当前页。试试「提取表格」。</span></div>
   </main>
   <footer>
-    <input id="instruction" placeholder="指令，如：提取表格 / 点击 登录">
+    <input id="instruction" placeholder="指令，如：提取表格 / 帮我把价格表抓下来">
     <button id="send">发送</button>
   </footer>
 <script>
@@ -151,6 +157,22 @@
         esc(d.tag || '') + '「' + esc(d.text || '') + '」</div>';
     } else if (r.tool === 'fill') {
       resultEl.innerHTML = '<div class="ok">已填写</div><div>当前值：' + esc(d.value || '') + '</div>';
+    } else if (r.tool === 'confirm') {
+      // Write tool from an instruction: show what will happen,
+      // execute only after explicit confirmation.
+      resultEl.innerHTML = '<div class="ok">将执行</div><div>' + esc(d.description || '') +
+        '</div><div class="confirm-actions">' +
+        '<button id="confirm-yes" class="primary">确认执行</button>' +
+        '<button id="confirm-no">取消</button></div>';
+      document.getElementById('confirm-yes').onclick = function () {
+        resultEl.innerHTML = '<span class="status">执行中…</span>';
+        send({ type: 'agent_tool', call: d.call });
+      };
+      document.getElementById('confirm-no').onclick = function () {
+        resultEl.innerHTML = '<span class="status">已取消，未执行。</span>';
+      };
+    } else if (r.tool === 'instruction') {
+      resultEl.innerHTML = '<span class="status">' + esc(d.message || '') + '</span>';
     } else if (r.tool === 'save_to_bitable') {
       resultEl.innerHTML = '<div class="ok">已存入多维表格</div><div>「' + esc(d.title) +
         '」共 ' + d.records + ' 条记录，在启动器打开多维表格即可查看。</div>';

@@ -103,3 +103,35 @@
 - 未验证：Mac/Windows 实机侧边栏手感、真实复杂站点
   （iframe/Shadow DOM 内元素不在本刀范围）、LLM 指令理解
   （第三刀 AI 网关）。
+
+## AI 网关验证（2026-12-31，第三刀，mock 模型）
+
+- VM 无真实模型密钥，用 `scripts/mock_llm.py`（OpenAI 兼容 mock，
+  按提示词返回建表 JSON/公式/工具调用，含一个非法工具）验证全链路；
+  真实模型（Ollama/云）未验，用户 Mac 配 `ai.json` 后验。
+- 网关：`GET /api/ai/status`、`POST /api/ai/chat`（非流式）；
+  配置 `<data-dir>/ai.json`（0600，首次启动生成 ai.example.json）
+  或 `JM_AI_BASE_URL/JM_AI_MODEL/JM_AI_API_KEY` 环境变量（优先，
+  改文件即生效）；模型由 daemon 配置决定，密钥只发往上游、
+  不进 status、不进页面（E2E 断言页面 HTML 无 key）。
+- 鉴权矩阵 curl 实测：无令牌 401；notes APP 令牌（未声明
+  `ai.chat`）status/chat 均 403；bitable 令牌（manifest 已加
+  `ai.chat`）200；mock 侧确认收到配置的 model 与
+  `Authorization: Bearer <key>`；非法 role 400；未配置 daemon
+  status configured=false、chat 503 并说明配法。
+- bitable AI 接回：生成/建表/公式/提取/查询/清洗/简报在适配层
+  组装提示词走网关；headless Chromium 真 UI 点「AI 智能建表」→
+  输入「个人读书管理表」→ 预览渲染 mock 返回的 5 字段/2 记录
+  （截图 15-bitable-ai-create.png）；公式提示词经网关返回
+  `{单价}*{数量}`。SDK `ai.chat/ai.status` node 实测通过。
+- 侧边栏 LLM 指令（xvfb 真外壳）：「帮我把页面里的价格表抓下来」
+  经 mock 产出 extract_table 并真实提取（截图 16）；写工具
+  「帮我点一下登录按钮」先显示「将执行 点击「登录」」确认框、
+  页面未动（截图 17），确认后才点击；确定性写指令同样确认、
+  取消有效；模型产出非法工具 `run_shell` 被严格校验拒绝未执行；
+  「帮我订机票」明确拒绝并给支持清单。
+- `cargo build --workspace` 零警告；`cargo test --workspace`
+  15 passed；bitable `bun run build` + `tsc --noEmit` 干净。
+- 未验证：真实模型效果与延迟、流式输出（本刀非流式）、
+  Mac/Windows 实机、AI 调用配额/计费统计、多步工具链
+  （如提取后自动存入仍需手动点保存）。

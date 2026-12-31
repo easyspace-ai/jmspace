@@ -26,9 +26,16 @@ cargo run -p jm-daemon -- --apps-dir apps   # http://127.0.0.1:8787/apps/bitable
 外壳启动器点「多维表格」即打开该地址（`JM_DAEMON_URL` 可改 daemon
 origin，默认 `http://127.0.0.1:8787`）。
 
+## AI（经底座 AI 网关）
+
+AI 生成/建表/公式/提取/查询/清洗/简报已接回：提示词在适配层
+`api.ts` 组装，经 daemon 的 `POST /api/ai/chat` 调用模型（manifest
+声明 `ai.chat` 权限）。模型与密钥只配在 daemon（`<data-dir>/ai.json`
+或 `JM_AI_*` 环境变量，见仓库根 README），未配置时 UI 显示明确的
+未配置状态与配法。
+
 ## 降级（底座尚未提供的能力）
 
-AI 生成/建表/公式/提取/查询/清洗/简报、自动化 webhook 与入站令牌、
-备份快照、WebDAV 同步、孤儿附件清理：`api.ts` 返回明确的未配置
-错误或空状态，UI 不崩、不假装成功。等底座补 AI 网关、任务引擎、
-备份能力后再接。
+自动化 webhook 与入站令牌、备份快照、WebDAV 同步、孤儿附件清理：
+`api.ts` 返回明确的未配置错误或空状态，UI 不崩、不假装成功。
+等底座补任务引擎、备份能力后再接。

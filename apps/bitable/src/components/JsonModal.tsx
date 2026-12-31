@@ -725,7 +725,7 @@ export function JsonModal({
                 <p className="text-[12px] text-[#646A73] leading-relaxed">
                   {backendHealth?.mode === 'jmspace'
                     ? '所有数据读写均通过 jm-daemon 的 collections API，数据存在底座的每项目 SQLite 里。'
-                    : '尚未检测到可用的 GOATBASE_URL 与 GOATBASE_SERVICE_ROLE_KEY，当前变更自动持久化到服务端 data/bases/<id>.json，附件存储在 data/uploads/。'}
+                    : '尚未连接 jmspace 底座（jm-daemon），请确认 daemon 已启动。'}
                 </p>
               </div>
 
@@ -736,7 +736,7 @@ export function JsonModal({
                     <div className="text-[12px] text-[#646A73] mt-0.5">
                       {aiStatus?.configured
                         ? `模型 ${aiStatus.model} · ${aiStatus.baseUrlOrigin}（${aiStatus.providerHint}）`
-                        : '未配置：请在服务端 .env 中设置 AI_BASE_URL 与 AI_MODEL（Ollama 可留空 API_KEY）'}
+                        : '未配置：请在 daemon 数据目录的 ai.json 填写 base_url/model/api_key，或设置 JM_AI_BASE_URL/JM_AI_MODEL 环境变量（Ollama 可留空 api_key）'}
                     </div>
                   </div>
                   <button
