@@ -26,9 +26,64 @@ pub struct AppManifest {
     #[serde(default)]
     pub entry: String,
     /// Capability permissions requested at install time,
-    /// e.g. ["kv", "tasks", "ai", "network:example.com"].
+    /// e.g. ["data.kv", "data.collections", "files", "tasks", "ai"].
+    /// The daemon re-checks these on every data API call against the
+    /// app's capability token.
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Launcher icon (emoji or short glyph); optional.
+    #[serde(default)]
+    pub icon: String,
+    /// Launcher accent color (CSS color); optional.
+    #[serde(default)]
+    pub color: String,
+}
+
+/// Canonical capability permission names. Legacy short names from
+/// early manifests ("kv") normalize to the canonical form.
+pub fn normalize_permission(p: &str) -> String {
+    match p.trim() {
+        "kv" => "data.kv".to_string(),
+        "collections" => "data.collections".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Does a manifest permission set grant `required` (canonical name)?
+pub fn permission_granted(permissions: &[String], required: &str) -> bool {
+    permissions
+        .iter()
+        .any(|p| normalize_permission(p) == required)
+}
+
+/// One entry of the daemon's app registry (`GET /api/apps`): a
+/// manifest found under the apps dir plus whether its frontend has
+/// been built (`dist/index.html` present).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub entry: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub color: String,
+    /// Frontend built and servable at `entry_url`.
+    pub built: bool,
+    /// Same-origin path the daemon serves the app from.
+    pub entry_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppRegistryResponse {
+    pub apps: Vec<AppInfo>,
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +212,16 @@ mod tests {
         assert!(!valid_project_id("../etc"));
         assert!(!valid_project_id(""));
         assert!(!valid_project_id("a/b"));
+    }
+
+    #[test]
+    fn permission_normalization() {
+        assert!(permission_granted(&["kv".into()], "data.kv"));
+        assert!(permission_granted(
+            &["data.collections".into(), "files".into()],
+            "files"
+        ));
+        assert!(!permission_granted(&["files".into()], "data.kv"));
     }
 
     #[test]

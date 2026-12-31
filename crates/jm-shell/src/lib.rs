@@ -22,6 +22,7 @@
 use cef::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod daemon;
 #[cfg(target_os = "macos")]
 mod mac;
 
@@ -312,6 +313,38 @@ pub fn push_state() {
     }
 }
 
+/// Push daemon status + app registry into launcher tabs. The
+/// registry is fetched from the daemon over HTTP (no CORS needed:
+/// the shell, not the page, does the fetch).
+pub fn push_launcher_state() {
+    let origin = daemon::origin();
+    let apps = daemon::fetch_registry(&origin);
+    let payload = serde_json::json!({
+        "daemon": daemon::status(),
+        "apps": apps,
+    });
+    let script = format!(
+        "window.__baseLauncherOnState && window.__baseLauncherOnState({payload});"
+    );
+    let browsers: Vec<Browser> = {
+        let sh = lock();
+        sh.tabs
+            .iter()
+            .filter(|t| t.url.starts_with("base://launcher"))
+            .filter_map(|t| t.view.browser())
+            .collect()
+    };
+    for browser in browsers {
+        if let Some(frame) = browser.main_frame() {
+            frame.execute_java_script(
+                Some(&CefString::from(script.as_str())),
+                Some(&CefString::from("base://launcher")),
+                0,
+            );
+        }
+    }
+}
+
 /// Bridge commands are defined in jm-contracts (shared protocol).
 type Command = jm_contracts::BridgeCommand;
 
@@ -331,7 +364,10 @@ wrap_task! {
 
 fn handle_command(cmd: Command) {
     match cmd {
-        Command::Ready => push_state(),
+        Command::Ready => {
+            push_state();
+            push_launcher_state();
+        }
         Command::Navigate { input } => navigate_active(&input),
         Command::Back => {
             if let Some(b) = active_browser() {
@@ -356,13 +392,15 @@ fn handle_command(cmd: Command) {
         Command::ToggleSidebar => toggle_sidebar(),
         Command::OpenApp { app } => {
             // Hosted apps are served by jm-daemon; the shell only
-            // builds the URL, it never links daemon code. Daemon
-            // origin is configurable for remote/server deployments.
-            const HOSTED_APPS: &[&str] = &["bitable"];
-            if HOSTED_APPS.contains(&app.as_str()) {
-                let origin = std::env::var("JM_DAEMON_URL")
-                    .unwrap_or_else(|_| "http://127.0.0.1:8787".to_string());
-                navigate_active(&format!("{}/apps/{app}/", origin.trim_end_matches('/')));
+            // builds the URL, it never links daemon code. Which apps
+            // are built comes from the daemon registry, not a
+            // hardcoded list; unbuilt apps get the placeholder page.
+            let origin = daemon::origin();
+            let built = daemon::fetch_registry(&origin)
+                .iter()
+                .any(|a| a.id == app && a.built);
+            if built {
+                navigate_active(&format!("{origin}/apps/{app}/"));
             } else {
                 navigate_active(&format!("base://app/{app}"));
             }
@@ -1027,6 +1065,10 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         return;
     }
 
+    // Daemon supervision: ensure jm-daemon is up (spawn if needed,
+    // unless JM_DAEMON_URL points remote) before the launcher opens.
+    daemon::ensure_daemon();
+
     // Optional CDP endpoint for Agent operation / automated verification.
     let debug_port =
         CefString::from(&cmd_line.switch_value(Some(&CefString::from("remote-debugging-port"))))
@@ -1059,6 +1101,9 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
 
     run_message_loop();
     shutdown();
+    // Only the daemon this shell spawned is stopped; an externally
+    // started or remote daemon keeps running.
+    daemon::stop_spawned_daemon();
 }
 
 /// macOS dock-reopen / terminate hooks (called from mac.rs).

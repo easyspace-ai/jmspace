@@ -5,6 +5,8 @@
   "description": "任务清单与提醒",
   "entry": "index.html",
   "permissions": [
-    "kv"
-  ]
+    "data.kv"
+  ],
+  "icon": "✅",
+  "color": "#188038"
 }

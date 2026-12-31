@@ -23,25 +23,54 @@ Daemon、只跑 Daemon 二进制在服务器（普通浏览器访问 APP）、
 本地外壳连远程 Daemon。
 
 当前阶段：**S0+S1 基础浏览器 + Daemon 通用能力（KV / collections
-文档 / files / 静态 APP 托管）+ 第一个真 APP「多维表格」**
-（原 ketable 前端，见 `apps/bitable/`）。后续切片：S2 Agent 经
-CDP 操作标签页、APP 安装与权限、S4 无头任务引擎、AI 网关。
+文档 / files / 静态 APP 托管）+ 第一个真 APP「多维表格」+
+底座一体化（外壳自动拉起/守护 Daemon、APP 注册表、能力令牌
+鉴权与权限复检）**。后续切片：S2 Agent 经 CDP 操作标签页、
+S4 无头任务引擎、AI 网关。
 
-## jm-daemon（独立部署验证）
+## 一体化运行（一条命令）
+
+```sh
+cargo build --workspace
+cd apps/bitable && bun install && bun run build && cd ../..
+# 启动外壳即可：它会检测 127.0.0.1:8787，未运行则自动拉起
+# 同目录/target 下的 jm-daemon，等 /health 通过再开启动器；
+# 启动器卡片来自 daemon 的 APP 注册表（GET /api/apps）。
+# 外壳退出时只终止自己拉起的 daemon，外部已运行的不动。
+./target/bundle/base-shell   # 打包方式见下方各平台步骤
+```
+
+相关环境变量：`JM_DAEMON_URL`（指向远程 daemon 时不拉起本地）、
+`JM_DAEMON_BIN`（jm-daemon 二进制路径）、`JM_APPS_DIR`、
+`JM_DATA_DIR`。daemon 找不到/启动失败时启动器页会显示明确状态。
+
+## jm-daemon（独立部署）
 
 ```sh
 cargo run -p jm-daemon -- --addr 127.0.0.1:8787 --data-dir ./jm-data --apps-dir apps
 # 或环境变量 JM_DAEMON_ADDR / JM_DATA_DIR / JM_APPS_DIR
-# 多维表格 APP（先在 apps/bitable 里 bun install && bun run build）:
-#   http://127.0.0.1:8787/apps/bitable/
 curl http://127.0.0.1:8787/health
-curl -X PUT http://127.0.0.1:8787/api/projects/crm/kv/settings \
-  -H 'content-type: application/json' -d '{"value":{"theme":"dark"}}'
-curl http://127.0.0.1:8787/api/projects/crm/kv/settings
+curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
 ```
 
 每项目一个 SQLite 文件（`<data-dir>/projects/<project>.db`），
 物理隔离。APP 侧用 `packages/sdk` 的 `createClient({project})`。
+
+### 鉴权（默认开启）
+
+- **主令牌**：首次启动生成，存 `<data-dir>/master-token`（0600），
+  全权限，用于独立部署/SDK/管理工具：
+  `curl -H "Authorization: Bearer $(cat jm-data/master-token)" ...`
+- **APP 能力令牌**：由主令牌 + app_id + manifest 权限集派生，
+  daemon 托管 APP 的 index 页时注入 `window.__JM_APP__.token`；
+  数据 API 每次复检：APP 令牌只能访问自己 project、只能用
+  manifest 声明的权限（`data.kv` / `data.collections` / `files`），
+  越权 403，无/错令牌 401。文件 URL 可用 `?token=`（供 `<img>`）。
+- **Host 校验**：只接受 loopback 或 `--allowed-hosts a,b`
+  （`JM_ALLOWED_HOSTS`）的 Host 头，防 DNS rebinding；数据 API
+  不开 CORS。服务器部署到域名下时需配 `--allowed-hosts`。
+- **开发逃生口**：`--no-auth` 显式关闭鉴权（默认开，不要在
+  部署环境使用）。
 
 ## 架构
 

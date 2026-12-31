@@ -15,15 +15,16 @@
 </head>
 <body>
   <h1 id="title">APP</h1>
-  <p>这是内置 APP 的占位页（<code id="url"></code>）。S3 接入 base-daemon 后，
-     这里将运行真实的静态 APP，前端经 base-sdk 调用底座的 KV / 文档 / SQL / 任务 / AI API，
-     数据按项目隔离保存在底座中。</p>
+  <p>这个 APP 还没有可运行的前端（<code id="url"></code>）：它在 daemon 注册表中
+     存在，但 <code>dist/</code> 尚未构建。在 APP 目录执行
+     <code>bun install &amp;&amp; bun run build</code> 后，回到启动器即可打开；
+     前端经底座 API 调用 KV / 文档 / 文件等能力，数据按项目隔离。</p>
 <script>
-  var names = { notes:'笔记', table:'多维表格', todo:'待办' };
+  var names = { notes:'笔记', bitable:'多维表格', todo:'待办' };
   var m = location.pathname.match(/\/app\/(\w+)/);
   var id = m ? m[1] : '';
-  document.title = (names[id] || id || 'APP') + ' · 占位';
-  document.getElementById('title').textContent = (names[id] || id || 'APP') + '（占位）';
+  document.title = (names[id] || id || 'APP') + ' · 未构建';
+  document.getElementById('title').textContent = (names[id] || id || 'APP') + '（未构建）';
   document.getElementById('url').textContent = location.href;
 </script>
 </body>

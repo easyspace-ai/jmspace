@@ -6,17 +6,24 @@
 //
 //   import { createClient } from "@jmspace/sdk";
 //   const base = createClient({ project: "crm" });
+// Auth: pass { token } explicitly (master token for server-side /
+// admin use), or omit it inside a daemon-hosted app page where the
+// daemon injects window.__JM_APP__.token automatically.
 //   await base.kv.set("settings", { theme: "dark" });
 //   const settings = await base.kv.get("settings");
 
-export function createClient({ baseUrl = "http://127.0.0.1:8787", project } = {}) {
+export function createClient({ baseUrl = "http://127.0.0.1:8787", project, token } = {}) {
+  const authToken = token ?? globalThis.__JM_APP__?.token;
   if (!project) throw new Error("createClient: project is required");
   const root = `${baseUrl.replace(/\/$/, "")}/api/projects/${encodeURIComponent(project)}`;
 
   async function request(path, options = {}) {
     const res = await fetch(`${root}${path}`, {
-      headers: { "content-type": "application/json" },
       ...options,
+      headers: {
+        "content-type": "application/json",
+        ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+      },
     });
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`jm-daemon ${res.status}: ${await res.text()}`);

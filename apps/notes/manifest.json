@@ -5,6 +5,8 @@
   "description": "Notion 类笔记，数据存底座",
   "entry": "index.html",
   "permissions": [
-    "kv"
-  ]
+    "data.kv"
+  ],
+  "icon": "📝",
+  "color": "#f9ab00"
 }

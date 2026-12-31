@@ -11,13 +11,25 @@
     color: #202124; min-height: 100vh; padding: 64px 48px;
   }
   h1 { font-size: 28px; font-weight: 600; margin-bottom: 8px; }
-  p.sub { color: #5f6368; margin-bottom: 40px; font-size: 14px; }
+  p.sub { color: #5f6368; margin-bottom: 24px; font-size: 14px; }
+  .daemon {
+    max-width: 900px; border-radius: 12px; padding: 14px 18px; margin-bottom: 28px;
+    font-size: 13px; line-height: 1.6; display: none;
+  }
+  .daemon.ok { display: block; background: #e6f4ea; color: #137333; }
+  .daemon.failed { display: block; background: #fce8e6; color: #a50e0e; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; max-width: 900px; }
   .card {
     background: #fff; border-radius: 16px; padding: 28px 20px; cursor: pointer;
     box-shadow: 0 1px 3px rgba(60,64,67,.15); transition: box-shadow .15s, transform .15s;
+    position: relative;
   }
   .card:hover { box-shadow: 0 4px 16px rgba(60,64,67,.22); transform: translateY(-2px); }
+  .card.unbuilt { opacity: .62; }
+  .badge {
+    position: absolute; top: 14px; right: 14px; font-size: 11px; color: #b06000;
+    background: #fef7e0; border-radius: 999px; padding: 2px 8px;
+  }
   .icon {
     width: 52px; height: 52px; border-radius: 14px; margin-bottom: 16px;
     display: flex; align-items: center; justify-content: center;
@@ -25,28 +37,48 @@
   }
   .name { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
   .desc { font-size: 13px; color: #5f6368; line-height: 1.5; }
+  .empty { color: #5f6368; font-size: 14px; }
 </style>
 </head>
 <body>
   <h1>应用启动器</h1>
-  <p class="sub">本地应用底座 · 内置 APP（多维表格已接入 jm-daemon，其余占位）</p>
-  <div class="grid" id="grid"></div>
+  <p class="sub">本地应用底座 · APP 来自 jm-daemon 注册表</p>
+  <div class="daemon" id="daemon"></div>
+  <div class="grid" id="grid"><div class="empty">正在从 daemon 读取 APP 注册表…</div></div>
 <script>
-  var apps = [
-    { id:'notes',  name:'笔记',     desc:'Notion 类笔记，数据存底座',   icon:'&#128221;', color:'#f9ab00' },
-    { id:'bitable', name:'多维表格', desc:'飞书多维表格类数据工具 · 数据存底座', icon:'&#128202;', color:'#1a73e8' },
-    { id:'todo',   name:'待办',     desc:'任务清单与提醒',              icon:'&#9989;',   color:'#188038' }
-  ];
   function send(cmd) { console.log("__BASE_CMD__" + JSON.stringify(cmd)); }
-  var grid = document.getElementById('grid');
-  apps.forEach(function(app){
-    var el = document.createElement('div');
-    el.className = 'card';
-    el.innerHTML = '<div class="icon" style="background:' + app.color + '">' + app.icon + '</div>' +
-                   '<div class="name">' + app.name + '</div><div class="desc">' + app.desc + '</div>';
-    el.onclick = function(){ send({type:'open_app', app: app.id}); };
-    grid.appendChild(el);
-  });
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  // Shell pushes {daemon:{state,origin,message}, apps:[AppInfo]} here.
+  window.__baseLauncherOnState = function (state) {
+    var d = state.daemon || {};
+    var banner = document.getElementById('daemon');
+    banner.className = 'daemon ' + (d.state === 'failed' ? 'failed' : 'ok');
+    banner.textContent = (d.state === 'failed' ? '⚠ ' : '● ') + (d.message || '');
+    var grid = document.getElementById('grid');
+    grid.innerHTML = '';
+    var apps = state.apps || [];
+    if (!apps.length) {
+      grid.innerHTML = '<div class="empty">注册表为空：daemon 未运行或 apps 目录下没有 APP（manifest.json）。</div>';
+      return;
+    }
+    apps.forEach(function (app) {
+      var el = document.createElement('div');
+      el.className = 'card' + (app.built ? '' : ' unbuilt');
+      el.innerHTML =
+        (app.built ? '' : '<span class="badge">未构建</span>') +
+        '<div class="icon" style="background:' + esc(app.color || '#5f6368') + '">' +
+          esc(app.icon || '🧩') + '</div>' +
+        '<div class="name">' + esc(app.name) + '</div>' +
+        '<div class="desc">' + esc(app.description || '') + '</div>';
+      el.onclick = function () { send({ type: 'open_app', app: app.id }); };
+      grid.appendChild(el);
+    });
+  };
+  send({ type: 'ready' });
 </script>
 </body>
 </html>

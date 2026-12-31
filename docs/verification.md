@@ -60,3 +60,23 @@
   base://sidebar 三视图，启动器截图 docs/screenshots/08-workspace-launcher.png。
 - 未验证：Mac 打包新路径（bundle metadata/ui/mac/OsEventArg 已保留适配，
   需 Mac 实机）、Windows 构建、CI 实际运行。
+
+## 底座一体化验证（2026-12-31）
+
+- 外壳守护：不预起 daemon 直接启动 shell（xvfb+CDP），daemon 被
+  自动拉起（进程参数 --addr/--apps-dir/--data-dir 可见），启动器
+  显示「daemon 已由外壳拉起」与注册表卡片（多维表格已构建、
+  笔记/待办「未构建」徽标），截图 11-launcher-registry.png；
+  点击多维表格卡片打开 APP 并「已同步」，截图 12-bitable-authed.png。
+- 外壳经 CDP Browser.close 干净退出后，其拉起的 daemon 被终止
+  （8787 关闭）；外部预先启动的 daemon 在外壳退出后仍运行。
+- 鉴权 curl 矩阵：无令牌 401、错令牌 401、APP 令牌访问自己
+  project collections 200、访问别的 project 403、用未声明权限
+  （bitable 令牌调 kv）403、files 上传 201、主令牌 200、
+  伪造 Host 头 403（health 与数据 API 均拒）、文件无令牌 401 /
+  ?token= 200、数据 API 无 CORS 头。master-token 文件 0600。
+- --no-auth 显式关闭后无令牌访问 200，启动日志标注 OFF。
+- 未验证：Mac bundle 内 daemon 二进制位置（外壳按同目录、
+  ../Resources、../Helpers、target/{debug,release}、PATH 顺序
+  查找，Mac 打包时需把 jm-daemon 放进 .app 并实机确认）、
+  Windows 守护进程终止行为、远程 JM_DAEMON_URL 实机。

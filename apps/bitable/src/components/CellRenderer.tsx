@@ -24,7 +24,7 @@ import type {
 import { OPTION_COLOR_KEYS, OPTION_COLOR_MAP } from '../types';
 import { PRESET_ATTACHMENTS } from '../data/seedData';
 import { formatDateTime, formatShortDate, isAttachmentList, isDateRange, uid } from '../utils/tableEngine';
-import { uploadFileApi } from '../services/api';
+import { fileUrlWithToken, uploadFileApi } from '../services/api';
 
 export function AttachmentThumb({
   item,
@@ -71,7 +71,7 @@ export function AttachmentThumb({
 
   return (
     <img
-      src={item.url}
+      src={fileUrlWithToken(item.url)}
       alt={item.name}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
@@ -459,7 +459,7 @@ export function CellDisplay({
         {items.slice(0, 3).map((att) => (
           <a
             key={att.id}
-            href={att.url}
+            href={fileUrlWithToken(att.url)}
             target="_blank"
             rel="noreferrer"
             onClick={(e) => e.stopPropagation()}
@@ -1047,7 +1047,7 @@ export function CellEditor({
                 className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#F7F8FA] text-[12px]"
               >
                 <a
-                  href={att.url}
+                  href={fileUrlWithToken(att.url)}
                   target="_blank"
                   rel="noreferrer"
                   className="truncate text-[#3370FF] hover:underline flex-1"

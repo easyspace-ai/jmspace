@@ -28,6 +28,21 @@ import { createEmptyBase, SEED_BASE } from '../data/seedData';
 export type BackendMode = 'jmspace';
 
 const PROJECT = 'bitable';
+
+// Capability token injected by jm-daemon into the served index page
+// (window.__JM_APP__), bound to this app + its manifest permissions.
+const APP_TOKEN: string | undefined = (window as any).__JM_APP__?.token;
+const authHeaders: Record<string, string> = APP_TOKEN
+  ? { Authorization: `Bearer ${APP_TOKEN}` }
+  : {};
+
+/** File URLs load via <img>/<a>, which cannot send headers; the
+ *  daemon also accepts ?token= for file fetches. Stored URLs stay
+ *  clean; the token is appended at render time. */
+export function fileUrlWithToken(url: string): string {
+  if (!APP_TOKEN || !url?.startsWith('/api/') || url.includes('token=')) return url;
+  return `${url}?token=${encodeURIComponent(APP_TOKEN)}`;
+}
 const COLLECTION = 'bases';
 const root = `/api/projects/${PROJECT}/collections/${COLLECTION}`;
 
@@ -39,8 +54,8 @@ export interface BackendHealth {
 
 async function request(path: string, options: RequestInit = {}): Promise<any> {
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
   });
   if (res.status === 404) return null;
   if (!res.ok) {
