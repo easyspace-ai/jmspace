@@ -42,16 +42,20 @@ if (-not (Test-Path apps\bitable\dist\index.html)) {
   throw "apps/bitable/dist/index.html missing - bitable frontend not built"
 }
 
+foreach ($bin in @("base-shell.exe", "jm-daemon.exe", "jm-mcp.exe")) {
+  if (-not (Test-Path "target\release\$bin")) {
+    throw "target\release\$bin missing (build first or unset SKIP_BUILD)"
+  }
+}
+
 # bundle-cef-app produces the CEF bootstrap exe + helpers + dlls
 # (Windows sandbox mode must start through that bootstrap).
+# --release is a real flag on the Windows variant; if it fails,
+# fail loudly instead of silently bundling debug binaries.
 if (Test-Path target\bundle) { Remove-Item -Recurse -Force target\bundle }
 cargo run --release --manifest-path "$env:CEF_RS_DIR\Cargo.toml" `
   --bin bundle-cef-app -- base-shell -o target\bundle --release
-if ($LASTEXITCODE -ne 0) {
-  cargo run --release --manifest-path "$env:CEF_RS_DIR\Cargo.toml" `
-    --bin bundle-cef-app -- base-shell -o target\bundle
-  if ($LASTEXITCODE -ne 0) { throw "bundle-cef-app failed" }
-}
+if ($LASTEXITCODE -ne 0) { throw "bundle-cef-app --release failed" }
 
 if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force (Join-Path $Out "apps") | Out-Null
