@@ -1,0 +1,513 @@
+//! Agent tools: operate the active content tab from the sidebar.
+//!
+//! Channel choice: in-process CDP via CEF's
+//! `BrowserHost::execute_dev_tools_method` + a
+//! `DevToolsMessageObserver`, rather than the remote-debugging
+//! HTTP/WS port or executeJavaScript+console callbacks.
+//! - Same CDP surface the headless layer and future MCP/LLM tools
+//!   will use (`Runtime.evaluate`, `Page.captureScreenshot`).
+//! - Results come back correlated by message id through the
+//!   observer; no nonce plumbing through page-visible console.
+//! - No listening port: nothing for web pages or other local
+//!   processes to connect to. Only the trusted base:// sidebar can
+//!   issue tool calls (bridge auth in the display handler), and
+//!   page JS has no path to this API.
+//!
+//! Save-to-bitable runs here in Rust: the sidebar sends the payload
+//! over the bridge, the shell attaches the daemon master token
+//! (read from the local data dir, never exposed to any page) and
+//! POSTs a bitable base document to the collections API.
+
+use cef::*;
+use jm_contracts::{AgentToolCall, AgentToolResult};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::daemon;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PendingKind {
+    Evaluate,
+    Screenshot,
+}
+
+struct Pending {
+    tool: String,
+    kind: PendingKind,
+    tab_title: String,
+    tab_url: String,
+}
+
+fn pending() -> &'static Mutex<HashMap<i32, Pending>> {
+    static PENDING: OnceLock<Mutex<HashMap<i32, Pending>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn registrations() -> &'static Mutex<HashMap<u64, Registration>> {
+    static REGS: OnceLock<Mutex<HashMap<u64, Registration>>> = OnceLock::new();
+    REGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_message_id() -> i32 {
+    static NEXT: AtomicI32 = AtomicI32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Push a tool result into the sidebar page.
+pub fn push_result(result: &AgentToolResult) {
+    let Ok(json) = serde_json::to_string(result) else {
+        return;
+    };
+    if let Some(frame) = crate::sidebar_browser().and_then(|b| b.main_frame()) {
+        let script = format!("window.__baseAgentOnResult && window.__baseAgentOnResult({json});");
+        frame.execute_java_script(
+            Some(&CefString::from(script.as_str())),
+            Some(&CefString::from("base://sidebar")),
+            0,
+        );
+    }
+}
+
+fn fail(tool: &str, tab_title: &str, tab_url: &str, error: String) {
+    push_result(&AgentToolResult {
+        tool: tool.to_string(),
+        ok: false,
+        data: serde_json::Value::Null,
+        error,
+        tab_title: tab_title.to_string(),
+        tab_url: tab_url.to_string(),
+    });
+}
+
+/// Entry point from the bridge. Runs on the UI thread.
+pub fn run(call: AgentToolCall) {
+    let tool = call.name().to_string();
+    if let AgentToolCall::SaveToBitable {
+        title,
+        source_url,
+        rows,
+        text,
+    } = call
+    {
+        save_to_bitable(&title, &source_url, &rows, &text);
+        return;
+    }
+
+    let Some((tab_id, tab_title, tab_url, browser)) = crate::active_tab_snapshot() else {
+        fail(&tool, "", "", "没有活动标签页".into());
+        return;
+    };
+    if tab_url.starts_with("base://") {
+        fail(
+            &tool,
+            &tab_title,
+            &tab_url,
+            "当前是底座内部页面，请先打开一个网页再使用 Agent 工具".into(),
+        );
+        return;
+    }
+    let Some(host) = browser.host() else {
+        fail(&tool, &tab_title, &tab_url, "标签页尚未就绪".into());
+        return;
+    };
+
+    // One observer per tab, kept alive in the registrations map.
+    {
+        let mut regs = registrations().lock().expect("agent regs");
+        if !regs.contains_key(&tab_id) {
+            let mut observer = AgentObserver::new();
+            if let Some(reg) = host.add_dev_tools_message_observer(Some(&mut observer)) {
+                regs.insert(tab_id, reg);
+            }
+        }
+    }
+
+    let (method, params, kind) = match &call {
+        AgentToolCall::Screenshot => {
+            let params = dictionary_value_create().expect("dict");
+            params.set_string(
+                Some(&CefString::from("format")),
+                Some(&CefString::from("png")),
+            );
+            ("Page.captureScreenshot", params, PendingKind::Screenshot)
+        }
+        _ => {
+            let expression = expression_for(&call);
+            let params = dictionary_value_create().expect("dict");
+            params.set_string(
+                Some(&CefString::from("expression")),
+                Some(&CefString::from(expression.as_str())),
+            );
+            params.set_bool(Some(&CefString::from("returnByValue")), 1);
+            params.set_bool(Some(&CefString::from("awaitPromise")), 1);
+            ("Runtime.evaluate", params, PendingKind::Evaluate)
+        }
+    };
+
+    let message_id = next_message_id();
+    pending().lock().expect("agent pending").insert(
+        message_id,
+        Pending {
+            tool: tool.clone(),
+            kind,
+            tab_title: tab_title.clone(),
+            tab_url: tab_url.clone(),
+        },
+    );
+    let mut params = params;
+    let sent = host.execute_dev_tools_method(
+        message_id,
+        Some(&CefString::from(method)),
+        Some(&mut params),
+    );
+    if sent == 0 {
+        pending().lock().expect("agent pending").remove(&message_id);
+        fail(&tool, &tab_title, &tab_url, "CDP 方法发送失败".into());
+    }
+}
+
+/// JS evaluated in the page for each extraction/interaction tool.
+/// Arguments are embedded as JSON literals (never string-spliced raw).
+fn expression_for(call: &AgentToolCall) -> String {
+    match call {
+        AgentToolCall::ExtractText => "(()=>({title:document.title,url:location.href,\
+            text:(document.body?document.body.innerText:'').slice(0,20000)}))()"
+            .to_string(),
+        AgentToolCall::ExtractLinks => "(()=>({title:document.title,url:location.href,\
+            links:[...document.querySelectorAll('a[href]')].slice(0,200).map(a=>({\
+            text:(a.innerText||'').trim().slice(0,120),href:a.href}))}))()"
+            .to_string(),
+        AgentToolCall::ExtractTable => "(()=>({title:document.title,url:location.href,\
+            tables:[...document.querySelectorAll('table')].slice(0,20).map(t=>({\
+            rows:[...t.querySelectorAll('tr')].slice(0,500).map(tr=>\
+            [...tr.querySelectorAll('th,td')].map(c=>(c.innerText||'').trim()))}))}))()"
+            .to_string(),
+        AgentToolCall::Click { selector, text } => {
+            let sel = serde_json::to_string(selector).unwrap_or_else(|_| "null".into());
+            let txt = serde_json::to_string(text).unwrap_or_else(|_| "null".into());
+            format!(
+                "(()=>{{const sel={sel},txt={txt};let el=null;\
+                 if(sel){{try{{el=document.querySelector(sel)}}catch(e){{return{{found:false,error:'选择器无效: '+e.message}}}}}}\
+                 if(!el&&txt){{const cands=[...document.querySelectorAll('a,button,[role=button],input[type=submit],input[type=button]')];\
+                 el=cands.find(e=>((e.innerText||e.value||'').trim())===txt)\
+                 ||cands.find(e=>((e.innerText||e.value||'').trim()).includes(txt));}}\
+                 if(!el)return{{found:false,error:'未找到元素'}};\
+                 el.scrollIntoView({{block:'center'}});\
+                 el.style.outline='3px solid #1a73e8';el.style.outlineOffset='2px';\
+                 const info={{found:true,tag:el.tagName.toLowerCase(),\
+                 text:(el.innerText||el.value||'').trim().slice(0,120)}};\
+                 el.click();return info;}})()"
+            )
+        }
+        AgentToolCall::Fill { selector, value } => {
+            let sel = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+            let val = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                "(()=>{{const el=document.querySelector({sel});\
+                 if(!el)return{{found:false,error:'未找到输入框'}};\
+                 el.scrollIntoView({{block:'center'}});el.focus();\
+                 const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;\
+                 const setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;\
+                 if(setter)setter.call(el,{val});else el.value={val};\
+                 el.dispatchEvent(new Event('input',{{bubbles:true}}));\
+                 el.dispatchEvent(new Event('change',{{bubbles:true}}));\
+                 return{{found:true,value:el.value}};}})()"
+            )
+        }
+        _ => "null".to_string(),
+    }
+}
+
+wrap_dev_tools_message_observer! {
+    struct AgentObserver {}
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_id: i32,
+            success: i32,
+            result: Option<&[u8]>,
+        ) {
+            let Some(p) = pending().lock().expect("agent pending").remove(&message_id) else {
+                return;
+            };
+            let raw = result
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_default();
+            let parsed: serde_json::Value =
+                serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            if success == 0 {
+                fail(&p.tool, &p.tab_title, &p.tab_url, format!("CDP 执行失败: {raw}"));
+                return;
+            }
+            match p.kind {
+                PendingKind::Screenshot => {
+                    let data = parsed
+                        .get("data")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if data.is_empty() {
+                        fail(&p.tool, &p.tab_title, &p.tab_url, "截图结果为空".into());
+                        return;
+                    }
+                    push_result(&AgentToolResult {
+                        tool: p.tool,
+                        ok: true,
+                        data: serde_json::json!({
+                            "image": format!("data:image/png;base64,{data}"),
+                        }),
+                        error: String::new(),
+                        tab_title: p.tab_title,
+                        tab_url: p.tab_url,
+                    });
+                }
+                PendingKind::Evaluate => {
+                    if let Some(exc) = parsed.get("exceptionDetails") {
+                        let msg = exc
+                            .get("exception")
+                            .and_then(|e| e.get("description"))
+                            .and_then(|d| d.as_str())
+                            .unwrap_or("页面脚本执行异常")
+                            .to_string();
+                        fail(&p.tool, &p.tab_title, &p.tab_url, msg);
+                        return;
+                    }
+                    let value = parsed
+                        .get("result")
+                        .and_then(|r| r.get("value"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    // Interaction tools report found:false as a soft error.
+                    if value.get("found") == Some(&serde_json::Value::Bool(false)) {
+                        let msg = value
+                            .get("error")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("未找到元素")
+                            .to_string();
+                        fail(&p.tool, &p.tab_title, &p.tab_url, msg);
+                        return;
+                    }
+                    push_result(&AgentToolResult {
+                        tool: p.tool,
+                        ok: true,
+                        data: value,
+                        error: String::new(),
+                        tab_title: p.tab_title,
+                        tab_url: p.tab_url,
+                    });
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Save extracted data as a bitable base document via the daemon.
+// ---------------------------------------------------------------------------
+
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// ISO-8601 UTC timestamp without a date crate.
+fn iso_now() -> String {
+    let secs = (unix_millis() / 1000) as i64;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.000Z")
+}
+
+/// Build a BitableBase document (shape mirrors apps/bitable types)
+/// from extracted rows, or from plain text lines when rows is empty.
+fn build_base_document(
+    title: &str,
+    source_url: &str,
+    rows: &[Vec<String>],
+    text: &str,
+) -> (serde_json::Value, usize) {
+    let stamp = unix_millis();
+    let (headers, data_rows): (Vec<String>, Vec<Vec<String>>) = if rows.len() > 1 {
+        (rows[0].clone(), rows[1..].to_vec())
+    } else if rows.len() == 1 {
+        (
+            (0..rows[0].len()).map(|i| format!("列{}", i + 1)).collect(),
+            rows.to_vec(),
+        )
+    } else {
+        (
+            vec!["内容".to_string()],
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(500)
+                .map(|l| vec![l.trim().to_string()])
+                .collect(),
+        )
+    };
+    let width = headers.len().max(1);
+    let field_ids: Vec<String> = (0..width).map(|i| format!("field-agent-{stamp}-{i}")).collect();
+    let fields: Vec<serde_json::Value> = (0..width)
+        .map(|i| {
+            serde_json::json!({
+                "id": field_ids[i],
+                "name": headers.get(i).cloned().unwrap_or_else(|| format!("列{}", i + 1)),
+                "type": "text",
+                "width": 200,
+                "isPrimary": i == 0,
+            })
+        })
+        .collect();
+    let now = iso_now();
+    let records: Vec<serde_json::Value> = data_rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let mut values = serde_json::Map::new();
+            for (ci, fid) in field_ids.iter().enumerate() {
+                values.insert(
+                    fid.clone(),
+                    serde_json::Value::String(row.get(ci).cloned().unwrap_or_default()),
+                );
+            }
+            serde_json::json!({
+                "id": format!("rec-agent-{stamp}-{ri}"),
+                "values": values,
+                "comments": [],
+                "createdAt": now,
+                "updatedAt": now,
+            })
+        })
+        .collect();
+    let record_count = records.len();
+    let table_id = format!("table-agent-{stamp}");
+    let view_id = format!("view-agent-{stamp}");
+    let doc = serde_json::json!({
+        "id": format!("base-agent-{stamp}"),
+        "title": if title.is_empty() { "Agent 提取".to_string() } else { title.to_string() },
+        "isStarred": false,
+        "activeTableId": table_id,
+        "members": [{
+            "id": "member-me", "name": "我", "role": "所有者",
+            "color": "#3370FF", "initials": "我",
+        }],
+        "tables": [{
+            "id": table_id,
+            "name": "提取数据",
+            "icon": "table",
+            "description": format!("由 Agent 从 {source_url} 提取"),
+            "fields": fields,
+            "records": records,
+            "views": [{
+                "id": view_id,
+                "name": "表格视图",
+                "type": "grid",
+                "hiddenFieldIds": [],
+                "fieldOrder": field_ids,
+                "filters": [],
+                "filterConjunction": "and",
+                "sorts": [],
+                "groupByFieldId": null,
+                "rowHeight": "medium",
+                "freezeFirstCol": true,
+                "aggregations": {},
+            }],
+            "activeViewId": view_id,
+        }],
+        "trash": [],
+        "activityLogs": [],
+        "automations": [],
+        "updatedAt": now,
+    });
+    (doc, record_count)
+}
+
+fn save_to_bitable(title: &str, source_url: &str, rows: &[Vec<String>], text: &str) {
+    let tool = "save_to_bitable";
+    if rows.is_empty() && text.trim().is_empty() {
+        fail(tool, title, source_url, "没有可保存的内容，请先提取表格或文本".into());
+        return;
+    }
+    let Some(token) = daemon::master_token() else {
+        fail(
+            tool,
+            title,
+            source_url,
+            "无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），未保存".into(),
+        );
+        return;
+    };
+    let (doc, record_count) = build_base_document(title, source_url, rows, text);
+    let base_id = doc["id"].as_str().unwrap_or_default().to_string();
+    let base_title = doc["title"].as_str().unwrap_or_default().to_string();
+    let origin = daemon::origin();
+    match daemon::http_post_json(
+        &origin,
+        "/api/projects/bitable/collections/bases",
+        &token,
+        &doc.to_string(),
+    ) {
+        Some((status, _)) if status == 200 || status == 201 => {
+            push_result(&AgentToolResult {
+                tool: tool.to_string(),
+                ok: true,
+                data: serde_json::json!({
+                    "base_id": base_id,
+                    "title": base_title,
+                    "records": record_count,
+                }),
+                error: String::new(),
+                tab_title: title.to_string(),
+                tab_url: source_url.to_string(),
+            });
+        }
+        Some((status, body)) => fail(
+            tool,
+            title,
+            source_url,
+            format!("daemon 写入失败（HTTP {status}）：{body}"),
+        ),
+        None => fail(tool, title, source_url, "daemon 无响应，未保存".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_document_from_rows() {
+        let rows = vec![
+            vec!["名称".into(), "价格".into()],
+            vec!["苹果".into(), "5".into()],
+            vec!["香蕉".into(), "3".into()],
+        ];
+        let (doc, count) = build_base_document("价格表", "https://x.test", &rows, "");
+        assert_eq!(count, 2);
+        assert_eq!(doc["tables"][0]["fields"][0]["name"], "名称");
+        assert_eq!(doc["tables"][0]["records"].as_array().unwrap().len(), 2);
+        let fid = doc["tables"][0]["fields"][1]["id"].as_str().unwrap();
+        assert_eq!(doc["tables"][0]["records"][0]["values"][fid], "5");
+    }
+
+    #[test]
+    fn iso_timestamp_shape() {
+        let ts = iso_now();
+        assert_eq!(ts.len(), 24, "{ts}");
+        assert!(ts.ends_with('Z'));
+    }
+}

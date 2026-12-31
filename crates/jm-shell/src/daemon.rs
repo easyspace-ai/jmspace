@@ -91,6 +91,66 @@ pub fn http_get(origin: &str, path: &str) -> Option<String> {
     Some(body.to_string())
 }
 
+/// Minimal HTTP/1.1 POST with a bearer token; returns (status, body).
+/// Used by the Agent sidebar's save-to-bitable tool: the shell (not
+/// any page) holds the token and performs the write.
+pub fn http_post_json(
+    origin: &str,
+    path: &str,
+    token: &str,
+    json_body: &str,
+) -> Option<(u16, String)> {
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?
+        .trim_end_matches('/');
+    let mut stream = TcpStream::connect(authority).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    Some((status, body))
+}
+
+/// Master token for shell-initiated daemon writes. Local mode: read
+/// `<data-dir>/master-token` (the shell spawned or shares the local
+/// daemon). Remote mode: JM_MASTER_TOKEN env, else None and the
+/// caller must surface an explicit error. The token is only ever
+/// held by this Rust process — never injected into any page.
+pub fn master_token() -> Option<String> {
+    if let Ok(t) = std::env::var("JM_MASTER_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    if std::env::var_os("JM_DAEMON_URL").is_some() {
+        return None; // remote daemon: token file is not ours to read
+    }
+    let data_dir = std::env::var("JM_DATA_DIR").unwrap_or_else(|_| "jm-data".into());
+    let raw = std::fs::read_to_string(PathBuf::from(data_dir).join("master-token")).ok()?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
 fn dechunk(body: &str) -> String {
     let mut out = String::new();
     let mut rest = body;

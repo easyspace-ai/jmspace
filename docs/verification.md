@@ -80,3 +80,26 @@
   ../Resources、../Helpers、target/{debug,release}、PATH 顺序
   查找，Mac 打包时需把 jm-daemon 放进 .app 并实机确认）、
   Windows 守护进程终止行为、远程 JM_DAEMON_URL 实机。
+
+## Agent 侧边栏验证（2026-12-31，第二刀）
+
+- 通道：进程内 CDP（CEF execute_dev_tools_method + DevTools
+  observer，Runtime.evaluate / Page.captureScreenshot），不开
+  远程调试端口；工具定义 jm-contracts::AgentToolCall。
+- `cargo build --workspace` 零警告；`cargo test --workspace`
+  12 passed（含指令解析、bitable 文档构建单测）。
+- xvfb 真外壳 + 本地测试页（scripts/agent_test_page.html，
+  scripts/verify_agent.py 驱动真侧边栏 UI）全断言通过：
+  侧边栏上下文跟随标签；提取表格得结构化行（名称/价格/产地，
+  苹果/香蕉/橙子）；存入多维表格后 daemon API 回读确认
+  base-agent-* 文档、字段与 3 条记录正确；填写 #name=张三 +
+  点击「登录」后页面状态变为「已登录：张三」（截图见蓝色
+  高亮框）；截图工具图片在侧边栏渲染；指令「提取链接」解析
+  执行、未知指令返回支持清单。
+- 安全：测试页加载时自发 __BASE_CMD__ toggle_sidebar 与
+  agent screenshot 均被桥鉴权忽略（侧边栏未被页面开关、
+  无截图结果）；主令牌只在宿主进程内使用。
+- 截图：13-agent-extract-table.png、14-agent-sidebar.png。
+- 未验证：Mac/Windows 实机侧边栏手感、真实复杂站点
+  （iframe/Shadow DOM 内元素不在本刀范围）、LLM 指令理解
+  （第三刀 AI 网关）。

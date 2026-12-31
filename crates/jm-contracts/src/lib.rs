@@ -103,6 +103,16 @@ pub enum BridgeCommand {
     ActivateTab { id: u64 },
     ToggleSidebar,
     OpenApp { app: String },
+    /// Run one Agent tool against the active content tab. Only the
+    /// sidebar (a trusted base:// page) sends this; the shell
+    /// executes it over in-process CDP and pushes the result back
+    /// into the sidebar. Web pages cannot send bridge commands.
+    AgentTool { call: AgentToolCall },
+    /// Free-text instruction from the sidebar input. Parsed
+    /// deterministically for now (see `parse_agent_instruction`);
+    /// slice 3 replaces the parser with the LLM gateway, producing
+    /// the same `AgentToolCall` shape.
+    AgentInstruction { text: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,6 +130,127 @@ pub struct ShellState {
     pub tabs: Vec<TabState>,
     pub active_id: u64,
     pub sidebar_visible: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Agent tools (sidebar / future LLM + MCP share this shape)
+// ---------------------------------------------------------------------------
+
+/// One Agent tool invocation. The deterministic instruction parser
+/// produces these today; the LLM gateway (slice 3) and an MCP
+/// server will produce/consume the exact same type.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum AgentToolCall {
+    /// Visible page text (title, url, innerText excerpt).
+    ExtractText,
+    /// All links: [{text, href}].
+    ExtractLinks,
+    /// HTML tables as structured rows: {tables: [{rows: [[cell]]}]}.
+    ExtractTable,
+    /// PNG screenshot of the active tab viewport (data URL result).
+    Screenshot,
+    /// Highlight + click an element, by CSS selector or visible text.
+    Click {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// Fill an input/textarea matched by CSS selector.
+    Fill { selector: String, value: String },
+    /// Persist extracted rows/text as a new bitable base document.
+    /// Executed by the shell over the daemon collections API; the
+    /// master token never enters any page.
+    SaveToBitable {
+        title: String,
+        #[serde(default)]
+        source_url: String,
+        /// Structured rows (first row = header) when saving a table.
+        #[serde(default)]
+        rows: Vec<Vec<String>>,
+        /// Plain text when saving extracted text/links.
+        #[serde(default)]
+        text: String,
+    },
+}
+
+impl AgentToolCall {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AgentToolCall::ExtractText => "extract_text",
+            AgentToolCall::ExtractLinks => "extract_links",
+            AgentToolCall::ExtractTable => "extract_table",
+            AgentToolCall::Screenshot => "screenshot",
+            AgentToolCall::Click { .. } => "click",
+            AgentToolCall::Fill { .. } => "fill",
+            AgentToolCall::SaveToBitable { .. } => "save_to_bitable",
+        }
+    }
+}
+
+/// Result pushed back into the sidebar after a tool runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentToolResult {
+    pub tool: String,
+    pub ok: bool,
+    /// Tool-specific structured payload (see each variant above).
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(default)]
+    pub error: String,
+    /// Context the tool ran against (active tab at call time).
+    #[serde(default)]
+    pub tab_title: String,
+    #[serde(default)]
+    pub tab_url: String,
+}
+
+/// Instructions the deterministic parser understands; shown in the
+/// sidebar when an instruction cannot be parsed.
+pub const AGENT_SUPPORTED_INSTRUCTIONS: &[&str] = &[
+    "提取文本",
+    "提取链接",
+    "提取表格",
+    "截图",
+    "点击 <元素文本>",
+    "填写 <选择器> <值>",
+    "存入多维表格（先提取表格/文本，再点保存按钮）",
+];
+
+/// Deterministic instruction -> tool call parser (slice 2 stand-in
+/// for the LLM). Returns None for anything unrecognized.
+pub fn parse_agent_instruction(text: &str) -> Option<AgentToolCall> {
+    let text = text.trim();
+    match text {
+        "提取文本" | "提取文字" | "extract text" => return Some(AgentToolCall::ExtractText),
+        "提取链接" | "extract links" => return Some(AgentToolCall::ExtractLinks),
+        "提取表格" | "extract table" => return Some(AgentToolCall::ExtractTable),
+        "截图" | "screenshot" => return Some(AgentToolCall::Screenshot),
+        _ => {}
+    }
+    if let Some(rest) = text.strip_prefix("点击") {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return Some(AgentToolCall::Click {
+                selector: None,
+                text: Some(target.to_string()),
+            });
+        }
+    }
+    if let Some(rest) = text.strip_prefix("填写") {
+        let mut parts = rest.trim().splitn(2, char::is_whitespace);
+        if let (Some(selector), Some(value)) = (parts.next(), parts.next()) {
+            let value = value.trim();
+            if !selector.is_empty() && !value.is_empty() {
+                return Some(AgentToolCall::Fill {
+                    selector: selector.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +353,38 @@ mod tests {
             "files"
         ));
         assert!(!permission_granted(&["files".into()], "data.kv"));
+    }
+
+    #[test]
+    fn agent_instruction_parser() {
+        assert!(matches!(
+            parse_agent_instruction("提取表格"),
+            Some(AgentToolCall::ExtractTable)
+        ));
+        assert!(matches!(
+            parse_agent_instruction("截图"),
+            Some(AgentToolCall::Screenshot)
+        ));
+        match parse_agent_instruction("点击 登录") {
+            Some(AgentToolCall::Click { text, .. }) => {
+                assert_eq!(text.as_deref(), Some("登录"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_agent_instruction("填写 #name 张三") {
+            Some(AgentToolCall::Fill { selector, value }) => {
+                assert_eq!(selector, "#name");
+                assert_eq!(value, "张三");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_agent_instruction("帮我订机票").is_none());
+        // Tool call wire format round-trips through the bridge.
+        let cmd: BridgeCommand = serde_json::from_str(
+            r#"{"type":"agent_tool","call":{"tool":"click","text":"登录"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(cmd, BridgeCommand::AgentTool { .. }));
     }
 
     #[test]

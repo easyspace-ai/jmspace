@@ -113,7 +113,8 @@ Client，故先用 console 通道作传输层；上面的 JSON 命令协议不�
 
 命令：`ready`、`navigate {input}`、`back`、`forward`、`reload`、
 `new_tab {url?}`、`close_tab {id}`、`activate_tab {id}`、
-`toggle_sidebar`、`open_app {app}`。
+`toggle_sidebar`、`open_app {app}`、`agent_tool {call}`、
+`agent_instruction {text}`。
 
 安全边界：桥按视图角色与标签当前 URL 鉴权，只接受 chrome / sidebar
 视图与 `base://` 标签页的命令；外部网页发出的同名 console 消息会被忽略。
@@ -126,6 +127,19 @@ window.__baseShellOnState({
   active_id, sidebar_visible
 });
 ```
+
+## Agent 侧边栏
+
+侧边栏是可信 `base://` 页，工具调用经桥到 Rust 宿主，宿主用进程内
+CDP（`execute_dev_tools_method` + observer，不开监听端口）操作当前
+活动标签：提取文本/链接/表格（结构化行）、页面截图、高亮并点击
+元素（文本或选择器）、填写输入框。工具定义在
+`jm-contracts::AgentToolCall`，确定性指令解析（「提取表格」
+「点击 登录」「填写 #name 张三」）与后续 LLM/MCP 共用同一形状。
+
+「存入多维表格」由宿主执行：侧边栏只传提取数据，宿主读本地
+data-dir 的主令牌（远程 daemon 用 `JM_MASTER_TOKEN`），把提取行
+建成 bitable base 文档写入 daemon collections。令牌不进入任何页面。
 
 ## CDP（Agent 操作入口）
 

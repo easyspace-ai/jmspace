@@ -9,21 +9,49 @@
     font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
     background: #f8f9fa; color: #202124; height: 100vh;
     display: flex; flex-direction: column; border-left: 1px solid #dadce0;
+    font-size: 13px;
   }
-  header { padding: 16px; border-bottom: 1px solid #e8eaed; }
+  header { padding: 14px 16px 10px; border-bottom: 1px solid #e8eaed; }
   header h2 { font-size: 15px; font-weight: 600; }
-  header p { font-size: 12px; color: #5f6368; margin-top: 4px; line-height: 1.5; }
-  main { flex: 1; padding: 16px; overflow-y: auto; }
-  .hint {
-    background: #e8f0fe; border-radius: 12px; padding: 14px;
-    font-size: 13px; line-height: 1.7; color: #174ea6;
+  #tab-context { margin-top: 8px; background: #fff; border: 1px solid #e8eaed;
+    border-radius: 10px; padding: 8px 10px; }
+  #tab-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #tab-url { color: #5f6368; font-size: 11px; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; margin-top: 2px; }
+  main { flex: 1; padding: 12px 16px; overflow-y: auto; }
+  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .tools button {
+    height: 30px; padding: 0 12px; border: 1px solid #dadce0; border-radius: 15px;
+    background: #fff; color: #202124; font-size: 12px; cursor: pointer;
   }
+  .tools button:hover { background: #e8f0fe; border-color: #1a73e8; color: #174ea6; }
+  .tools button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+  .tools button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 6px; margin-bottom: 8px; }
+  .row input {
+    flex: 1; min-width: 0; height: 30px; border: 1px solid #dadce0; border-radius: 8px;
+    padding: 0 10px; font-size: 12px; outline: none; background: #fff;
+  }
+  .row button {
+    height: 30px; padding: 0 12px; border: 1px solid #dadce0; border-radius: 8px;
+    background: #fff; font-size: 12px; cursor: pointer; white-space: nowrap;
+  }
+  #result { background: #fff; border: 1px solid #e8eaed; border-radius: 10px;
+    padding: 10px; min-height: 80px; line-height: 1.6; word-break: break-word; }
+  #result .status { color: #5f6368; }
+  #result .error { color: #b3261e; }
+  #result .ok { color: #137333; font-weight: 600; }
+  #result pre { white-space: pre-wrap; font-size: 12px; max-height: 320px; overflow-y: auto; }
+  #result table { border-collapse: collapse; font-size: 12px; margin: 6px 0; }
+  #result td, #result th { border: 1px solid #e8eaed; padding: 3px 7px; text-align: left; }
+  #result img { max-width: 100%; border-radius: 6px; border: 1px solid #e8eaed; }
+  #result a { color: #1a73e8; text-decoration: none; }
   footer { padding: 12px; border-top: 1px solid #e8eaed; display: flex; gap: 8px; }
-  input {
-    flex: 1; height: 38px; border: 1px solid #dadce0; border-radius: 19px;
+  footer input {
+    flex: 1; min-width: 0; height: 38px; border: 1px solid #dadce0; border-radius: 19px;
     padding: 0 14px; font-size: 13px; outline: none; background: #fff;
   }
-  button {
+  footer button {
     height: 38px; padding: 0 16px; border: 0; border-radius: 19px;
     background: #1a73e8; color: #fff; font-size: 13px; cursor: pointer;
   }
@@ -32,14 +60,148 @@
 <body>
   <header>
     <h2>Agent 助手</h2>
-    <p>S2 将接入 CDP 操作当前标签页；S3 后可调用 APP 声明的工具。</p>
+    <div id="tab-context">
+      <div id="tab-title">（无活动标签页）</div>
+      <div id="tab-url"></div>
+    </div>
   </header>
   <main>
-    <div class="hint">占位界面。将来你可以在这里说：<br>「把这个页面里的价格提取成表格」<br>「帮我新建一个 CRM 应用」</div>
+    <div class="tools">
+      <button data-tool="extract_text">提取文本</button>
+      <button data-tool="extract_links">提取链接</button>
+      <button data-tool="extract_table">提取表格</button>
+      <button data-tool="screenshot">截图</button>
+      <button id="save-bitable" class="primary" disabled>存入多维表格</button>
+    </div>
+    <div class="row">
+      <input id="click-text" placeholder="要点击的元素文本，如：登录">
+      <button id="click-btn">点击</button>
+    </div>
+    <div class="row">
+      <input id="fill-selector" placeholder="选择器，如 #name" style="flex:0 0 38%">
+      <input id="fill-value" placeholder="要填写的值">
+      <button id="fill-btn">填写</button>
+    </div>
+    <div id="result"><span class="status">打开一个网页后，用上方工具或下方指令操作当前页。试试「提取表格」。</span></div>
   </main>
   <footer>
-    <input placeholder="给 Agent 发指令（占位）" disabled>
-    <button disabled>发送</button>
+    <input id="instruction" placeholder="指令，如：提取表格 / 点击 登录">
+    <button id="send">发送</button>
   </footer>
+<script>
+  function send(cmd) { console.log('__BASE_CMD__' + JSON.stringify(cmd)); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  var lastExtract = null; // {title, url, rows?, text?} for save-to-bitable
+  var resultEl = document.getElementById('result');
+  var saveBtn = document.getElementById('save-bitable');
+
+  window.__baseAgentOnState = function (state) {
+    document.getElementById('tab-title').textContent = state.tab_title || '（无标题）';
+    document.getElementById('tab-url').textContent = state.tab_url || '';
+  };
+
+  function renderTable(rows) {
+    if (!rows.length) return '<span class="status">（空表）</span>';
+    var html = '<table>';
+    rows.slice(0, 50).forEach(function (row, i) {
+      html += '<tr>' + row.map(function (c) {
+        return (i === 0 ? '<th>' : '<td>') + esc(c) + (i === 0 ? '</th>' : '</td>');
+      }).join('') + '</tr>';
+    });
+    return html + '</table>';
+  }
+
+  window.__baseAgentOnResult = function (r) {
+    if (!r.ok) {
+      resultEl.innerHTML = '<span class="error">' + esc(r.error || '执行失败') + '</span>';
+      return;
+    }
+    var d = r.data || {};
+    if (r.tool === 'extract_text') {
+      lastExtract = { title: d.title || r.tab_title, url: d.url || r.tab_url, text: d.text || '' };
+      saveBtn.disabled = !lastExtract.text;
+      resultEl.innerHTML = '<div class="ok">已提取文本</div><pre>' + esc(d.text || '') + '</pre>';
+    } else if (r.tool === 'extract_links') {
+      var links = d.links || [];
+      lastExtract = {
+        title: d.title || r.tab_title, url: d.url || r.tab_url,
+        rows: [['文本', '链接']].concat(links.map(function (l) { return [l.text, l.href]; }))
+      };
+      saveBtn.disabled = !links.length;
+      resultEl.innerHTML = '<div class="ok">已提取 ' + links.length + ' 个链接</div>' +
+        links.slice(0, 50).map(function (l) {
+          return '<div><a href="#" title="' + esc(l.href) + '">' + esc(l.text || l.href) + '</a></div>';
+        }).join('');
+    } else if (r.tool === 'extract_table') {
+      var tables = d.tables || [];
+      var first = tables.length ? tables[0].rows : [];
+      lastExtract = { title: d.title || r.tab_title, url: d.url || r.tab_url, rows: first };
+      saveBtn.disabled = !first.length;
+      resultEl.innerHTML = '<div class="ok">已提取 ' + tables.length + ' 张表' +
+        (tables.length ? '（第一张 ' + first.length + ' 行）' : '') + '</div>' +
+        tables.map(function (t) { return renderTable(t.rows); }).join('');
+    } else if (r.tool === 'screenshot') {
+      resultEl.innerHTML = '<div class="ok">页面截图</div><img src="' + d.image + '">';
+    } else if (r.tool === 'click') {
+      resultEl.innerHTML = '<div class="ok">已点击</div><div>' +
+        esc(d.tag || '') + '「' + esc(d.text || '') + '」</div>';
+    } else if (r.tool === 'fill') {
+      resultEl.innerHTML = '<div class="ok">已填写</div><div>当前值：' + esc(d.value || '') + '</div>';
+    } else if (r.tool === 'save_to_bitable') {
+      resultEl.innerHTML = '<div class="ok">已存入多维表格</div><div>「' + esc(d.title) +
+        '」共 ' + d.records + ' 条记录，在启动器打开多维表格即可查看。</div>';
+    } else {
+      resultEl.innerHTML = '<pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
+    }
+  };
+
+  document.querySelectorAll('.tools button[data-tool]').forEach(function (btn) {
+    btn.onclick = function () {
+      resultEl.innerHTML = '<span class="status">执行中…</span>';
+      send({ type: 'agent_tool', call: { tool: btn.dataset.tool } });
+    };
+  });
+  saveBtn.onclick = function () {
+    if (!lastExtract) return;
+    resultEl.innerHTML = '<span class="status">保存中…</span>';
+    send({ type: 'agent_tool', call: {
+      tool: 'save_to_bitable',
+      title: (lastExtract.title || 'Agent 提取') + '（Agent 提取）',
+      source_url: lastExtract.url || '',
+      rows: lastExtract.rows || [],
+      text: lastExtract.text || ''
+    }});
+  };
+  document.getElementById('click-btn').onclick = function () {
+    var text = document.getElementById('click-text').value.trim();
+    if (!text) return;
+    resultEl.innerHTML = '<span class="status">执行中…</span>';
+    send({ type: 'agent_tool', call: { tool: 'click', text: text } });
+  };
+  document.getElementById('fill-btn').onclick = function () {
+    var selector = document.getElementById('fill-selector').value.trim();
+    var value = document.getElementById('fill-value').value;
+    if (!selector) return;
+    resultEl.innerHTML = '<span class="status">执行中…</span>';
+    send({ type: 'agent_tool', call: { tool: 'fill', selector: selector, value: value } });
+  };
+  function sendInstruction() {
+    var input = document.getElementById('instruction');
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    resultEl.innerHTML = '<span class="status">执行中…</span>';
+    send({ type: 'agent_instruction', text: text });
+  }
+  document.getElementById('send').onclick = sendInstruction;
+  document.getElementById('instruction').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') sendInstruction();
+  });
+  send({ type: 'ready' });
+</script>
 </body>
 </html>

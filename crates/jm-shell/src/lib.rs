@@ -22,6 +22,7 @@
 use cef::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod agent;
 mod daemon;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -262,6 +263,40 @@ fn active_browser() -> Option<Browser> {
     lock().active_tab().and_then(|t| t.view.browser())
 }
 
+/// Snapshot of the active content tab for Agent tools.
+pub(crate) fn active_tab_snapshot() -> Option<(u64, String, String, Browser)> {
+    let sh = lock();
+    let tab = sh.active_tab()?;
+    let browser = tab.view.browser()?;
+    Some((tab.id, tab.title.clone(), tab.url.clone(), browser))
+}
+
+pub(crate) fn sidebar_browser() -> Option<Browser> {
+    lock().sidebar_view.clone().and_then(|v| v.browser())
+}
+
+/// Push active-tab context into the sidebar so its header follows
+/// tab switches and navigation.
+fn push_sidebar_state() {
+    let (title, url) = {
+        let sh = lock();
+        match sh.active_tab() {
+            Some(t) => (t.title.clone(), t.url.clone()),
+            None => (String::new(), String::new()),
+        }
+    };
+    let payload = serde_json::json!({ "tab_title": title, "tab_url": url });
+    if let Some(frame) = sidebar_browser().and_then(|b| b.main_frame()) {
+        let script =
+            format!("window.__baseAgentOnState && window.__baseAgentOnState({payload});");
+        frame.execute_java_script(
+            Some(&CefString::from(script.as_str())),
+            Some(&CefString::from("base://sidebar")),
+            0,
+        );
+    }
+}
+
 pub fn toggle_sidebar() {
     let visible = {
         let mut sh = lock();
@@ -311,6 +346,7 @@ pub fn push_state() {
             );
         }
     }
+    push_sidebar_state();
 }
 
 /// Push daemon status + app registry into launcher tabs. The
@@ -390,6 +426,23 @@ fn handle_command(cmd: Command) {
         Command::CloseTab { id } => close_tab(id),
         Command::ActivateTab { id } => activate_tab(id),
         Command::ToggleSidebar => toggle_sidebar(),
+        Command::AgentTool { call } => agent::run(call),
+        Command::AgentInstruction { text } => {
+            match jm_contracts::parse_agent_instruction(&text) {
+                Some(call) => agent::run(call),
+                None => agent::push_result(&jm_contracts::AgentToolResult {
+                    tool: "instruction".to_string(),
+                    ok: false,
+                    data: serde_json::Value::Null,
+                    error: format!(
+                        "暂时无法理解「{text}」。本刀支持的指令：{}（AI 理解将在 AI 网关接入后提供）",
+                        jm_contracts::AGENT_SUPPORTED_INSTRUCTIONS.join("、")
+                    ),
+                    tab_title: String::new(),
+                    tab_url: String::new(),
+                }),
+            }
+        }
         Command::OpenApp { app } => {
             // Hosted apps are served by jm-daemon; the shell only
             // builds the URL, it never links daemon code. Which apps
