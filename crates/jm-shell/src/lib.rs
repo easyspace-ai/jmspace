@@ -387,6 +387,91 @@ pub fn push_launcher_state_msg(message: Option<String>) {
     }
 }
 
+fn tabs_with_url(prefix: &str) -> Vec<Browser> {
+    let sh = lock();
+    sh.tabs
+        .iter()
+        .filter(|t| t.url.starts_with(prefix))
+        .filter_map(|t| t.view.browser())
+        .collect()
+}
+
+fn push_to_tabs(prefix: &str, script: &str) {
+    for browser in tabs_with_url(prefix) {
+        if let Some(frame) = browser.main_frame() {
+            frame.execute_java_script(
+                Some(&CefString::from(script)),
+                Some(&CefString::from(prefix)),
+                0,
+            );
+        }
+    }
+}
+
+/// Push the settings snapshot into settings tabs: daemon status +
+/// live health, version/dirs/AI config, app registry, and the
+/// cross-project job list (fetched host-side with the master
+/// token; the page never holds it).
+pub fn push_settings_state(message: Option<String>) {
+    if tabs_with_url("base://settings").is_empty() {
+        return;
+    }
+    let origin = daemon::origin();
+    let payload = serde_json::json!({
+        "daemon": daemon::status(),
+        "health": daemon::health_json(),
+        "apps": daemon::fetch_registry(&origin),
+        "jobs": daemon::master_get("/api/jobs")
+            .and_then(|v| v.get("jobs").cloned())
+            .unwrap_or_else(|| serde_json::json!([])),
+        "mcp": daemon::master_get("/api/mcp/status"),
+        "settings": daemon::settings_json(),
+        "message": message,
+    });
+    let script =
+        format!("window.__baseSettingsOnState && window.__baseSettingsOnState({payload});");
+    push_to_tabs("base://settings", &script);
+}
+
+/// Push Playground context: installed apps (project choices), the
+/// selected project and its approved permissions. Resolving the
+/// capability token happens host-side; only permissions cross
+/// into the page.
+pub fn push_playground_state(project: &str, message: Option<String>) {
+    if tabs_with_url("base://playground").is_empty() {
+        return;
+    }
+    let origin = daemon::origin();
+    let apps: Vec<serde_json::Value> = daemon::fetch_registry(&origin)
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "id": a.id,
+                "name": a.name,
+                "icon": a.icon,
+                "source": a.source,
+                "approved_permissions": a.approved_permissions,
+            })
+        })
+        .collect();
+    let (permissions, is_app, error) = match daemon::playground_token(project, false) {
+        Ok((_, perms, is_app)) => (perms, is_app, None),
+        Err(e) => (Vec::new(), project != jm_contracts::PLAYGROUND_PROJECT, Some(e)),
+    };
+    let payload = serde_json::json!({
+        "daemon": daemon::status(),
+        "apps": apps,
+        "project": project,
+        "permissions": permissions,
+        "is_app": is_app,
+        "error": error,
+        "message": message,
+    });
+    let script =
+        format!("window.__basePlaygroundOnState && window.__basePlaygroundOnState({payload});");
+    push_to_tabs("base://playground", &script);
+}
+
 /// Bridge commands are defined in jm-contracts (shared protocol).
 type Command = jm_contracts::BridgeCommand;
 
@@ -409,6 +494,8 @@ fn handle_command(cmd: Command) {
         Command::Ready => {
             push_state();
             push_launcher_state();
+            push_settings_state(None);
+            push_playground_state(jm_contracts::PLAYGROUND_PROJECT, None);
         }
         Command::Navigate { input } => navigate_active(&input),
         Command::Back => {
@@ -486,6 +573,47 @@ fn handle_command(cmd: Command) {
                 "AI 模型配置已保存，立即生效。".to_string(),
             );
         }
+        Command::TestAiConfig => test_ai_config(),
+        Command::RefreshSettings => push_settings_state(None),
+        Command::SetMcpEnabled { enabled } => {
+            app_admin_action(
+                "/api/mcp/config".to_string(),
+                serde_json::json!({ "enabled": enabled }),
+                if enabled {
+                    "MCP 已开启：外部 AI 可连接，写操作仍需在此批准。".to_string()
+                } else {
+                    "MCP 已关闭：外部 AI 的工具调用将被拒绝。".to_string()
+                },
+            );
+        }
+        Command::McpPendingDecision { id, approve } => {
+            app_admin_action(
+                format!(
+                    "/api/mcp/pending/{id}/{}",
+                    if approve { "approve" } else { "reject" }
+                ),
+                serde_json::json!({}),
+                if approve {
+                    "已批准并生效。".to_string()
+                } else {
+                    "已拒绝，未生效。".to_string()
+                },
+            );
+        }
+        Command::PlaygroundSelect { project } => {
+            // Token resolution does HTTP; keep it off the UI thread.
+            std::thread::spawn(move || {
+                let mut task = PlaygroundStateTask::new(Arc::new(Mutex::new(Some(project))));
+                post_task(ThreadId::UI, Some(&mut task));
+            });
+        }
+        Command::PlaygroundRequest {
+            id,
+            project,
+            method,
+            path,
+            body,
+        } => playground_request(id, project, method, path, body),
         Command::UninstallApp { app, delete_data } => {
             app_admin_action(
                 format!("/api/apps/{app}/uninstall"),
@@ -508,7 +636,10 @@ wrap_task! {
     impl Task {
         fn execute(&self) {
             let message = self.message.lock().expect("launcher msg").take();
-            push_launcher_state_msg(message);
+            push_launcher_state_msg(message.clone());
+            // Settings shows the same apps/AI state; keep it fresh
+            // after install/approve/uninstall/save-config actions.
+            push_settings_state(message);
         }
     }
 }
@@ -520,15 +651,226 @@ fn app_admin_action(path: String, body: serde_json::Value, ok_message: String) {
         let message = match daemon::master_post(&path, &body, 60) {
             Ok(v) => {
                 // Import returns the AppInfo; name it in the banner.
-                match v.get("name").and_then(|n| n.as_str()) {
-                    Some(name) => format!("「{name}」{ok_message}"),
-                    None => ok_message,
+                // MCP decisions return a result sentence; show it.
+                if let Some(result) = v.get("result").and_then(|n| n.as_str()) {
+                    result.to_string()
+                } else {
+                    match v.get("name").and_then(|n| n.as_str()) {
+                        Some(name) => format!("「{name}」{ok_message}"),
+                        None => ok_message,
+                    }
                 }
             }
             Err(e) => format!("操作失败：{e}"),
         };
         let mut task = LauncherMsgTask::new(Arc::new(Mutex::new(Some(message))));
         post_task(ThreadId::UI, Some(&mut task));
+    });
+}
+
+wrap_task! {
+    struct PlaygroundStateTask {
+        project: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(project) = self.project.lock().expect("playground project").take() {
+                push_playground_state(&project, None);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct ScriptTask {
+        prefix: Arc<Mutex<Option<String>>>,
+        script: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let prefix = self.prefix.lock().expect("script prefix").take();
+            let script = self.script.lock().expect("script body").take();
+            if let (Some(prefix), Some(script)) = (prefix, script) {
+                push_to_tabs(&prefix, &script);
+            }
+        }
+    }
+}
+
+fn post_script(prefix: &str, script: String) {
+    let mut task = ScriptTask::new(
+        Arc::new(Mutex::new(Some(prefix.to_string()))),
+        Arc::new(Mutex::new(Some(script))),
+    );
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+/// Settings "测试连接": one minimal chat through the gateway,
+/// host-side with the master token. Result (model reply excerpt
+/// or the daemon's explicit error) goes back into settings tabs.
+fn test_ai_config() {
+    std::thread::spawn(move || {
+        let payload = match daemon::master_post(
+            "/api/ai/chat",
+            &serde_json::json!({
+                "messages": [{ "role": "user", "content": "ping" }],
+                "max_tokens": 16,
+            }),
+            70,
+        ) {
+            Ok(v) => {
+                let model = v.get("model").and_then(|m| m.as_str()).unwrap_or("");
+                let content = v.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                let excerpt: String = content.chars().take(80).collect();
+                serde_json::json!({
+                    "ok": true,
+                    "message": format!("连接成功：模型 {model} 已回复「{excerpt}」"),
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "message": format!("连接失败：{e}"),
+            }),
+        };
+        post_script(
+            "base://settings",
+            format!("window.__baseSettingsOnAiTest && window.__baseSettingsOnAiTest({payload});"),
+        );
+    });
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Validate a Playground proxy path: only the selected project's
+/// data/function routes, the AI gateway, and /health. This is
+/// what keeps editor code inside its chosen project even though
+/// the host performs the call.
+fn playground_path_allowed(project: &str, path: &str) -> bool {
+    if path.contains("..") || path.contains("token=") || path.contains('\\') {
+        return false;
+    }
+    let clean = path.split('?').next().unwrap_or(path);
+    clean == "/health"
+        || clean.starts_with("/api/ai/")
+        || clean.starts_with(&format!("/api/projects/{project}/"))
+}
+
+/// Proxy one Playground API call with the project's capability
+/// token (host-held). Binary bodies (file downloads) cross back
+/// base64-encoded; JSON/text bodies as plain text.
+fn playground_request(
+    id: u64,
+    project: String,
+    method: String,
+    path: String,
+    body: Option<serde_json::Value>,
+) {
+    std::thread::spawn(move || {
+        let reply = |status: u16, content_type: &str, body: Vec<u8>| {
+            let (text, b64) = match String::from_utf8(body.clone()) {
+                Ok(t) => (Some(t), None),
+                Err(_) => (None, Some(base64_encode(&body))),
+            };
+            let payload = serde_json::json!({
+                "id": id,
+                "status": status,
+                "content_type": content_type,
+                "body": text,
+                "body_base64": b64,
+            });
+            post_script(
+                "base://playground",
+                format!(
+                    "window.__basePlaygroundOnResponse && window.__basePlaygroundOnResponse({payload});"
+                ),
+            );
+        };
+        let fail = |status: u16, message: &str| {
+            reply(
+                status,
+                "application/json",
+                serde_json::json!({ "error": message }).to_string().into_bytes(),
+            );
+        };
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+            fail(400, "Playground 只支持 GET/POST/PUT/DELETE");
+            return;
+        }
+        if !jm_contracts::valid_project_id(&project)
+            || !playground_path_allowed(&project, &path)
+        {
+            fail(
+                403,
+                "Playground 只能访问当前所选 project 的 API（/api/projects/<project>/…、/api/ai/…、/health）",
+            );
+            return;
+        }
+        let body_text = body
+            .as_ref()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let timeout = if path.starts_with("/api/ai/chat") {
+            70
+        } else if path.ends_with("/run") {
+            35
+        } else {
+            15
+        };
+        // One retry with a fresh token on 401 (approval change
+        // rotates app tokens; the cache may be stale).
+        for attempt in 0..2 {
+            let (token, _, _) = match daemon::playground_token(&project, attempt > 0) {
+                Ok(t) => t,
+                Err(e) => {
+                    fail(502, &e);
+                    return;
+                }
+            };
+            match daemon::http_request_full(
+                &method,
+                &daemon::origin(),
+                &path,
+                &token,
+                &body_text,
+                timeout,
+            ) {
+                Some((401, _, _)) if attempt == 0 => continue,
+                Some((status, content_type, resp_body)) => {
+                    reply(status, &content_type, resp_body);
+                    return;
+                }
+                None => {
+                    fail(502, "daemon 无响应（未运行或超时）");
+                    return;
+                }
+            }
+        }
     });
 }
 
@@ -986,6 +1328,8 @@ fn page_for_url(url: &str) -> Option<&'static [u8]> {
         "shell" => Some(include_bytes!("../ui/chrome.html")),
         "launcher" => Some(include_bytes!("../ui/launcher.html")),
         "sidebar" => Some(include_bytes!("../ui/sidebar.html")),
+        "settings" => Some(include_bytes!("../ui/settings.html")),
+        "playground" => Some(include_bytes!("../ui/playground.html")),
         "app" => Some(include_bytes!("../ui/app.html")),
         _ => None,
     }
@@ -1271,7 +1615,39 @@ pub fn close_all_browsers() {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_input;
+    use super::{base64_encode, playground_path_allowed, resolve_input};
+
+    #[test]
+    fn playground_proxy_path_guard() {
+        assert!(playground_path_allowed("notes", "/api/projects/notes/kv/a"));
+        assert!(playground_path_allowed(
+            "playground",
+            "/api/projects/playground/jobs/x/runs?limit=5"
+        ));
+        assert!(playground_path_allowed("notes", "/api/ai/chat"));
+        assert!(playground_path_allowed("notes", "/health"));
+        // Cross-project, admin surfaces and token smuggling: denied.
+        assert!(!playground_path_allowed("notes", "/api/projects/todo/kv/a"));
+        assert!(!playground_path_allowed("notes", "/api/apps/import"));
+        assert!(!playground_path_allowed("notes", "/api/jobs"));
+        assert!(!playground_path_allowed(
+            "notes",
+            "/api/projects/notes/files/x?token=abc"
+        ));
+        assert!(!playground_path_allowed(
+            "notes",
+            "/api/projects/notes/../todo/kv"
+        ));
+    }
+
+    #[test]
+    fn base64_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode("你好".as_bytes()), "5L2g5aW9");
+    }
 
     #[test]
     fn resolves_urls_and_searches() {

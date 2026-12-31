@@ -167,7 +167,9 @@ pub(crate) fn validate_generated_html(html: &str) -> Result<(), String> {
 
 /// Validate model-produced manifest fields + HTML and build the
 /// manifest to persist. `existing` is the app being revised.
-fn validate_generated(
+/// Also used for MCP-submitted apps (external AI writes the code,
+/// same allowlist + static check; caller re-stamps source="mcp").
+pub(crate) fn validate_generated(
     v: &serde_json::Value,
     builtin_ids: &[String],
     existing: Option<&AppManifest>,
@@ -488,36 +490,52 @@ pub(crate) async fn install(
     }
     validate_generated_html(&html).map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
 
-    let target = user_apps_dir(&state).join(&manifest.id);
-    let mut backup_available = false;
-    if target.join("manifest.json").is_file() {
-        let old_version = scan_manifests(&user_apps_dir(&state))
-            .into_iter()
-            .find(|m| m.id == manifest.id)
-            .map(|m| m.version)
-            .unwrap_or_else(|| "0.0.0".to_string());
-        let backup = backups_dir(&state)
-            .join(&manifest.id)
-            .join(format!("v{old_version}-{}", unix_millis()));
-        copy_dir(&target, &backup)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-        backup_available = true;
-        std::fs::remove_dir_all(&target)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    }
-    copy_dir(&draft_dir, &target)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let backup_available = install_package(&state, &manifest, &html)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let _ = std::fs::remove_dir_all(&draft_dir);
-    // The sidebar confirmation (which listed these permissions)
-    // is the approval record. On revise, this approves exactly
-    // the new version's declared set.
-    record_approval(&state, &manifest.id, &declared_permissions(&manifest));
-    invalidate_registry(&state);
-    crate::tasks::sync_manifest_jobs(&state);
     Ok(Json(AppInstallResponse {
         app: app_info(&state, &manifest, &headers),
         backup_available,
     }))
+}
+
+/// Install a validated single-file app package into the user apps
+/// area, backing up any previous version first (rollback chain),
+/// and record the user's confirmation as approval of exactly the
+/// declared permission set. Shared by AI-draft install and MCP
+/// submission approval — both are user-confirmed in the shell.
+/// Returns whether a previous version was backed up.
+pub(crate) fn install_package(
+    state: &AppState,
+    manifest: &AppManifest,
+    html: &str,
+) -> Result<bool, String> {
+    let target = user_apps_dir(state).join(&manifest.id);
+    let mut backup_available = false;
+    if target.join("manifest.json").is_file() {
+        let old_version = scan_manifests(&user_apps_dir(state))
+            .into_iter()
+            .find(|m| m.id == manifest.id)
+            .map(|m| m.version)
+            .unwrap_or_else(|| "0.0.0".to_string());
+        let backup = backups_dir(state)
+            .join(&manifest.id)
+            .join(format!("v{old_version}-{}", unix_millis()));
+        copy_dir(&target, &backup).map_err(|e| e.to_string())?;
+        backup_available = true;
+        std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    std::fs::write(
+        target.join("manifest.json"),
+        serde_json::to_string_pretty(manifest).unwrap_or_default(),
+    )
+    .and_then(|_| std::fs::write(target.join("index.html"), html))
+    .map_err(|e| e.to_string())?;
+    record_approval(state, &manifest.id, &declared_permissions(manifest));
+    invalidate_registry(state);
+    crate::tasks::sync_manifest_jobs(state);
+    Ok(backup_available)
 }
 
 /// DELETE /api/apps/drafts/{draft_id} — master only.

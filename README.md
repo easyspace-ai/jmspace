@@ -11,7 +11,9 @@ jmspace/
     jm-daemon/     # BaaS 后端，独立二进制，可脱离浏览器部署到服务器
     jm-shell/      # CEF 浏览器外壳（纯 Rust 宿主 + Chromium 视图）
     jm-headless/   # 无头执行层（HTTP 抓取/提取引擎，Obscura 接入点）
+    jm-mcp/        # stdio MCP server：外部 AI 接入（薄翻译层，连 daemon）
   packages/sdk/    # JS SDK，APP 开发者面对的契约
+  skills/jmspace/  # 给外部 AI 的 Skill（APP 规范 + 示例模板）
   apps/            # 内置 APP（notes / bitable / todo）
   docs/ scripts/   # 验证记录与 CDP 脚本
 ```
@@ -28,7 +30,8 @@ files / 静态 APP 托管）+ 内置 APP（笔记 / 多维表格 / 待办）+
 与权限复检、每 APP 独立 origin、安装/审批/卸载）+ Agent 侧边栏
 经 CDP 操作标签页 + AI 网关（侧边栏自然语言指令、AI 实时创建
 APP）+ JS 自定义路由/函数（QuickJS 沙箱）+ 任务引擎
-（cron/间隔定时函数与爬虫任务）+ 三平台打包。
+（cron/间隔定时函数与爬虫任务）+ MCP 外部 AI 接入
+（提交 APP/读写数据/建任务，写操作待批准）+ 三平台打包。
 
 ## 安装运行（最终用户）
 
@@ -47,7 +50,7 @@ APP）+ JS 自定义路由/函数（QuickJS 沙箱）+ 任务引擎
 `%APPDATA%\jmspace`、Linux `~/.local/share/jmspace`），不在
 安装目录里，升级/重装不丢数据，备份拷走整个数据目录即可。
 
-首次使用 AI 功能：在启动器底部「设置」里填接口地址、模型名、
+首次使用 AI 功能：在「设置」页（工具栏齿轮 / 启动器卡片 / 地址栏 `base://settings`）里填接口地址、模型名、
 API 密钥保存即可（本地 Ollama 填 `http://127.0.0.1:11434/v1` +
 模型名、密钥留空）。密钥只存数据目录 `ai.json`（0600），不进
 任何 APP 页面。
@@ -125,7 +128,7 @@ curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
 ### AI 网关
 
 模型配置只存在 daemon，密钥永不下发到页面。最简单的配法是
-启动器底部「设置」表单（经外壳写 `<data-dir>/ai.json`，0600，
+「设置」页（`base://settings`）表单（另有「测试连接」一键验证）（经外壳写 `<data-dir>/ai.json`，0600，
 保存即生效，密钥不回显）。也可以手动配（环境变量优先，
 改文件即生效、无需重启 daemon）：
 
@@ -150,6 +153,30 @@ JM_AI_BASE_URL=https://api.deepseek.com/v1 JM_AI_MODEL=deepseek-chat JM_AI_API_K
 - 侧边栏自然语言指令：已知句式本地解析不花模型调用；未知指令经
   网关产出工具调用 JSON，严格校验后执行，写操作（点击/填写/保存）
   先在侧边栏确认。
+
+### 设置页与 Playground
+
+- **设置** `base://settings`（工具栏齿轮、启动器卡片、地址栏均可达）：
+  通用（版本/数据目录/内置 APP 目录/daemon 状态与谁拉起的）、AI 模型
+  表单 + 测试连接、APP 管理（来源/版本/已批准权限、批准、卸载）、
+  任务只读列表（调度/下次运行/最近状态；数据经桥由宿主主令牌通道取，
+  主令牌不进页面）。启动器只保留入口卡片。
+- **Playground** `base://playground`（工具栏 `</>`、启动器卡片）：
+  左侧 JS 编辑器（行号/Tab 缩进），右侧输出控制台（console.log/
+  返回值/错误/耗时），Cmd/Ctrl+Enter 运行。代码在 async 作用域执行，
+  可用 SDK 形态的 `base`（kv/collection/files/ai/fn/tasks/health）。
+  目标 project 默认 `playground` 沙盒（全套数据权限、与真实 APP 隔离），
+  也可选已装 APP 的 project——用其已批准权限，顶部横幅明示当前
+  project 与权限，选真实 APP 时有警告。调用经桥由宿主代理：
+  能力令牌只在宿主进程（daemon 主令牌专属
+  `POST /api/playground/token` 解析），页面连能力令牌都拿不到，
+  且宿主限制路径只能是所选 project 的 API / AI 网关 / health。
+  内置示例一键载入运行：健康检查、KV 读写删、collections 增删查、
+  文件上传下载、AI 对话、bitable `/fn/stats`（自动切 bitable）、
+  间隔任务看 runs。代码可保存为命名片段（playground 沙盒 KV），
+  重启仍在，可删除。
+- `GET /api/jobs`（主令牌专属）：跨 project 任务列表 + 最近运行状态，
+  供设置页只读展示；APP 令牌仍走每 project 的 jobs 路由。
 
 ### JS 自定义路由/函数（PocketBase 式后端扩展）
 
@@ -350,6 +377,44 @@ zip-slip/大小/文件数防护）。导入落到用户 APP 区
 /api/apps/{id}/uninstall` `{delete_data}`；注册表
 `GET /api/apps` 每项带 `entry_url`（独立 origin）、
 `approved_permissions`/`pending_permissions`/`approval_state`。
+
+### MCP（外部 AI 接入）
+
+让 Claude Code、Cursor 等外部 AI 连接底座：看已装 APP、提交它
+写好的 APP、读数据、提议写数据/建任务。`jm-mcp` 是 stdio
+MCP server（客户端拉起），它读本机数据目录的主令牌并转发到
+daemon 的主令牌接口 `/api/mcp/*`——外部 AI 永远接触不到令牌；
+开关、静态校验、待批准队列与审计日志都在 daemon 侧。
+
+1. 打开 jmspace **设置 → MCP 区**，打开开关（默认关闭；关时
+   所有工具调用被拒绝）。
+2. 把设置页给出的配置 JSON 加进客户端（Claude Code 的
+   `.mcp.json` 或 Cursor 的 `.muse/mcp.json`，形状相同）：
+
+```json
+{
+  "mcpServers": {
+    "jmspace": { "command": "/path/to/jm-mcp", "args": [] }
+  }
+}
+```
+
+3. 让 AI 参考仓库 `skills/jmspace/SKILL.md`（APP 规范、权限
+   白名单、数据 API、示例模板 `examples/crm.html`）写 APP，
+   它用 `submit_app` 提交。
+
+工具：`list_apps` / `app_status` / `read_data` / `list_tasks`
+只读直行；`submit_app` / `write_data` / `create_task` 只进
+**待批准队列**，在设置 MCP 区查看权限/内容后批准才生效
+（拒绝则丢弃）。提交的 APP 过与 AI 生成 APP 相同的校验
+（权限只能 `data.kv`/`data.collections`/`files`/`ai.chat`，
+单文件 HTML 禁外链/eval/localStorage），来源记为 `mcp`，
+同 id 改版走备份/回滚链。每次调用记审计日志（工具/参数摘要/
+结果，设置页可看最近记录）。没有 `playground_eval`：MCP 不在
+daemon 里跑任意 JS，交互式验证用外壳 Playground。
+`jm-mcp` 参数：`--data-dir` / `JM_DATA_DIR`（主令牌位置）、
+`--daemon-url` / `JM_DAEMON_URL`（默认 `http://127.0.0.1:8787`）；
+daemon 未运行或开关未开时工具返回明确指引。
 
 ## CDP（Agent 操作入口）
 

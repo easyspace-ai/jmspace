@@ -277,3 +277,56 @@
 - 未验证：Mac .app/DMG 与 Windows zip 仅脚本就绪（CI 三平台
   打包出 artifact，workflow 需手动放置才生效），签名/公证/
   自动更新未做；Mac/Windows 实机首次运行手感未验。
+
+## 设置页 + Playground 验证（2027-01-01，Linux VM + Xvfb + mock 模型）
+
+- 设置页 `base://settings`（工具栏齿轮/启动器卡片/地址栏）：通用区
+  daemon 健康与谁拉起的、数据/APP 目录正确；AI 表单保存 mock 配置
+  → 已配置、密钥不回显；「测试连接」经网关最小请求成功显示模型回复；
+  APP 管理列三内置 APP 与已批准权限；任务列表显示 bitable
+  stats-snapshot（每 1 小时）。截图 `screenshots/26-settings.png` 已读图。
+- Playground `base://playground`：内置示例逐个真跑全过——健康检查、
+  KV 读写删（counter 自增 42）、collections 增删查、文件上传下载
+  （中文内容回读一致）、AI 对话（mock 回复）、bitable `/fn/stats`
+  （自动切 bitable project + 真实数据警告横幅）、间隔任务创建→
+  runs succeeded→删除。切 notes project 读到种子笔记；未声明的
+  data.kv 调用在控制台显示 403。片段保存后重启外壳仍在，AI 配置
+  同样保留。截图 `screenshots/27-playground.png` 已读图。
+  脚本：`scripts/verify_settings_playground.py` phase1/phase2 全过。
+- 安全形态：Playground 调用经桥由宿主代理，能力令牌只在宿主进程
+  （daemon 主令牌专属 `POST /api/playground/token` 解析，沙盒
+  project 合成全套数据权限、真实 APP 只给已批准集），宿主限制路径
+  只能是所选 project API / AI 网关 / health（单元测试覆盖跨
+  project/admin 路径/token 参数拒绝）。
+- `cargo build/test --workspace` 零警告、32 tests。
+- 未验证：Mac/Windows 实机手感与 Cmd+Enter（代码同路径，未实测）；
+  真实模型测试连接（mock 只证明链路）。
+
+## MCP Server + Skill 验证（2027-01-01，Linux VM）
+
+- 新 crate `crates/jm-mcp`：stdio MCP server（客户端拉起，读数据
+  目录主令牌转发 daemon 主令牌接口 `/api/mcp/*`，外部 AI 不接触
+  令牌）；开关/静态校验/待批准队列/审计日志都在 daemon
+  （`crates/jm-daemon/src/mcp.rs`，system.db 三表）。工具
+  list_apps/app_status/read_data/list_tasks 只读直行；
+  submit_app/write_data/create_task 只进待批准队列，设置页 MCP
+  区批准才生效。无 playground_eval（不在 daemon 跑任意 JS）。
+- `scripts/verify_mcp.py` 真连 stdio JSON-RPC 全过：默认关拒绝
+  →开启 list_apps→外链脚本/functions 权限提交被拒→CRM 提交
+  pending 且不在注册表→write_data pending 时数据不变→
+  create_task pending→批准后数据读回/任务 source=mcp→拒绝不
+  落盘→批准 CRM 安装（source=mcp、限制性 CSP、令牌注入、录入
+  客户后 MCP 读回）→改版加 data.kv 未批准前不授予、批准后
+  v0.1.1 生效→审计含全部工具与批准/拒绝且参数摘要脱敏→关
+  开关再拒绝。
+- xvfb 真外壳：设置 MCP 区默认关、配置 JSON 显示 jm-mcp 路径；
+  点开关开启→jm-mcp 提交 CRM→设置待批准队列显示权限与批准/
+  拒绝按钮、审计记录→点批准→APP 列表出现「客户管理 · 外部
+  AI (MCP)」→打开 crm.localhost 录入客户成功。截图
+  `screenshots/28-mcp-settings.png`、`29-mcp-crm-app.png` 已读图。
+- Skill：`skills/jmspace/SKILL.md` + `examples/crm.html` 模板
+  （即验证提交的 CRM）。打包脚本三平台带 jm-mcp 二进制。
+- `cargo build/test --workspace` 零警告、34 tests。
+- 未验证：Claude Code/Cursor 真客户端连接（协议为标准 stdio
+  JSON-RPC，脚本按同形态真连）；Mac/Windows 实机与打包内
+  jm-mcp 路径（设置页按同目录/Resources/target 顺序解析）。

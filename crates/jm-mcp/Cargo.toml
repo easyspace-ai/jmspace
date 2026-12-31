@@ -1,0 +1,16 @@
+[package]
+name = "jm-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "jmspace MCP server (stdio): lets external AI clients list/submit apps and read/propose data, with user approval in the shell"
+
+# Thin translator only: reads the master token from the data dir
+# and forwards tool calls to the daemon's master-only /api/mcp/*
+# endpoints, where the switch, validation, pending-approval queue
+# and audit log live. Depends on jm-contracts only (data-dir
+# resolution), never on jm-daemon/jm-shell internals.
+[dependencies]
+jm-contracts = { path = "../jm-contracts" }
+serde.workspace = true
+serde_json.workspace = true

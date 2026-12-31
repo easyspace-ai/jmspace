@@ -333,6 +333,54 @@ pub enum BridgeCommand {
         #[serde(default)]
         api_key: String,
     },
+    /// Settings page: probe the AI gateway with one minimal chat
+    /// request (host-side, master token) and report ok/error back
+    /// into the settings page. Proves config + upstream + key in
+    /// one shot without exposing any of them to the page.
+    TestAiConfig,
+    /// Settings page asks for a fresh snapshot (daemon status, AI
+    /// config, app registry, all jobs). Host pushes it via
+    /// `window.__baseSettingsOnState`.
+    RefreshSettings,
+    /// Settings MCP section: enable/disable external-AI MCP access
+    /// (daemon master-only `POST /api/mcp/config`). Default off;
+    /// while off the daemon refuses every MCP tool call.
+    SetMcpEnabled {
+        enabled: bool,
+    },
+    /// Settings MCP section: approve or reject one pending MCP
+    /// item (app submission / data write / task creation). Only
+    /// approval makes it take effect.
+    McpPendingDecision {
+        id: String,
+        approve: bool,
+    },
+    /// Playground page selected a target project. Host resolves
+    /// the project's capability token (daemon master endpoint)
+    /// and keeps it host-side; the page only learns the project
+    /// name + approved permission set via
+    /// `window.__basePlaygroundOnState`.
+    PlaygroundSelect {
+        project: String,
+    },
+    /// One Playground API call, proxied by the host with the
+    /// selected project's capability token. The page never holds
+    /// any token (master or capability): base:// pages cannot
+    /// fetch the daemon cross-origin (no CORS), and keeping the
+    /// token host-side means user code in the editor cannot
+    /// exfiltrate it. `path` must be `/health`, `/api/ai/...` or
+    /// `/api/projects/{project}/...` (host-enforced), so a
+    /// playground script can only touch its selected project.
+    /// Result is pushed via `window.__basePlaygroundOnResponse`
+    /// with the same `id`.
+    PlaygroundRequest {
+        id: u64,
+        project: String,
+        method: String,
+        path: String,
+        #[serde(default)]
+        body: Option<serde_json::Value>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -881,6 +929,40 @@ pub struct JobRunListResponse {
     pub project: String,
     pub job_id: String,
     pub runs: Vec<JobRunInfo>,
+}
+
+/// Sandbox project id for the Playground (base://playground).
+/// Not an installed app: the daemon synthesizes a manifest for it
+/// with the full data permission set, so playground scripts can
+/// exercise KV/collections/files/AI/tasks without touching any
+/// real app's data. Selecting a real app's project instead uses
+/// that app's approved permissions only.
+pub const PLAYGROUND_PROJECT: &str = "playground";
+
+/// Permissions granted to the playground sandbox project. No
+/// `functions`: there is no functions/ code behind it; calling
+/// `/fn/...` requires selecting the app that owns the functions.
+pub const PLAYGROUND_PERMISSIONS: &[&str] =
+    &["data.kv", "data.collections", "files", "ai.chat", "tasks"];
+
+/// `POST /api/playground/token` (master only): resolve the
+/// capability token + approved permissions for one project
+/// (the playground sandbox or an installed app). The shell host
+/// calls this and keeps the token in its own process; pages
+/// never see it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaygroundTokenRequest {
+    pub project: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaygroundTokenResponse {
+    pub project: String,
+    pub token: String,
+    pub permissions: Vec<String>,
+    /// True when `project` is a real installed app (its data is
+    /// live), false for the playground sandbox.
+    pub is_app: bool,
 }
 
 /// Project ids become file names (one SQLite file per project),

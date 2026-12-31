@@ -57,7 +57,8 @@ cp -R "$APP_SRC" dist-package/jmspace.app
 RES="dist-package/jmspace.app/Contents/Resources"
 mkdir -p "$RES/apps"
 cp target/release/jm-daemon "$RES/jm-daemon"
-chmod +x "$RES/jm-daemon"
+cp target/release/jm-mcp "$RES/jm-mcp"
+chmod +x "$RES/jm-daemon" "$RES/jm-mcp"
 for app in notes todo; do
   mkdir -p "$RES/apps/$app"
   cp "apps/$app/manifest.json" "apps/$app/index.html" "$RES/apps/$app/"

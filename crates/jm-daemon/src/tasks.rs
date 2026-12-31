@@ -263,7 +263,7 @@ fn validate_schedule(schedule: &JobSchedule) -> Result<(), String> {
     }
 }
 
-fn validate_job(
+pub(crate) fn validate_job(
     name: &str,
     kind: &str,
     schedule: &JobSchedule,
@@ -865,16 +865,19 @@ pub(crate) async fn scheduler_loop(state: AppState) {
 // REST API (auth: data_auth maps jobs -> tasks permission)
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn jobs_create(
-    State(state): State<AppState>,
-    Path(project): Path<String>,
-    Json(req): Json<JobCreateRequest>,
-) -> Result<(StatusCode, Json<JobInfo>), (StatusCode, Json<ApiError>)> {
-    if !valid_project_id(&project) {
-        return Err(err(StatusCode::BAD_REQUEST, "invalid project id"));
+/// Create a job row (shared by REST create and MCP approval).
+/// `source` is "api" for REST/app-created, "mcp" for jobs an
+/// external AI proposed and the user approved.
+pub(crate) fn create_job(
+    state: &AppState,
+    project: &str,
+    req: &JobCreateRequest,
+    source: &str,
+) -> Result<JobInfo, String> {
+    if !valid_project_id(project) {
+        return Err("invalid project id".into());
     }
-    validate_job(&req.name, &req.kind, &req.schedule, &req.params)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    validate_job(&req.name, &req.kind, &req.schedule, &req.params)?;
     let now = now_secs();
     let id = format!("job-{}-{}", unix_millis(), &random_hex(3));
     let next = if req.enabled {
@@ -882,30 +885,61 @@ pub(crate) async fn jobs_create(
     } else {
         None
     };
-    {
-        let conn = state.system_db.lock().expect("system db mutex");
-        conn.execute(
-            "INSERT INTO jobs (id, project, name, kind, params, cron, interval_secs, \
-             enabled, source, next_run_at, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'api', ?9, ?10, ?10)",
-            rusqlite::params![
-                id,
-                project,
-                req.name,
-                req.kind,
-                req.params.to_string(),
-                req.schedule.cron,
-                req.schedule.interval_secs.map(|v| v as i64),
-                req.enabled as i64,
-                next,
-                now
-            ],
-        )
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    }
     let conn = state.system_db.lock().expect("system db mutex");
-    let job = get_job(&conn, &project, &id)
-        .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "job vanished"))?;
+    conn.execute(
+        "INSERT INTO jobs (id, project, name, kind, params, cron, interval_secs, \
+         enabled, source, next_run_at, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+        rusqlite::params![
+            id,
+            project,
+            req.name,
+            req.kind,
+            req.params.to_string(),
+            req.schedule.cron,
+            req.schedule.interval_secs.map(|v| v as i64),
+            req.enabled as i64,
+            source,
+            next,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    get_job(&conn, project, &id).ok_or_else(|| "job vanished".to_string())
+}
+
+/// Jobs for one project, or all projects when `project` is None
+/// (MCP list_tasks / settings).
+pub(crate) fn list_jobs(state: &AppState, project: Option<&str>) -> Result<Vec<JobInfo>, String> {
+    let conn = state.system_db.lock().expect("system db mutex");
+    let (sql, params): (String, Vec<String>) = match project {
+        Some(p) => (
+            format!(
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE project = ?1 ORDER BY created_at, name"
+            ),
+            vec![p.to_string()],
+        ),
+        None => (
+            format!("SELECT {JOB_COLUMNS} FROM jobs ORDER BY project, created_at, name"),
+            Vec::new(),
+        ),
+    };
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let jobs = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), job_from_row)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(jobs)
+}
+
+pub(crate) async fn jobs_create(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(req): Json<JobCreateRequest>,
+) -> Result<(StatusCode, Json<JobInfo>), (StatusCode, Json<ApiError>)> {
+    let job = create_job(&state, &project, &req, "api")
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
     Ok((StatusCode::CREATED, Json(job)))
 }
 
@@ -928,6 +962,54 @@ pub(crate) async fn jobs_list(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(Json(JobListResponse { project, jobs }))
+}
+
+/// `GET /api/jobs` (master only): every job across projects with
+/// its most recent run status, for the shell settings page's
+/// read-only task list. App tokens keep using the per-project
+/// routes; this cross-project view is a base-admin surface.
+pub(crate) async fn jobs_all(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let conn = state.system_db.lock().expect("system db mutex");
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs ORDER BY project, created_at, name"
+        ))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let jobs = stmt
+        .query_map([], job_from_row)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let last: Option<(String, String)> = conn
+            .query_row(
+                "SELECT status, error FROM job_runs WHERE job_id = ?1 \
+                 ORDER BY started_at DESC LIMIT 1",
+                [&job.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let mut value = serde_json::to_value(&job).unwrap_or_default();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "last_run_status".into(),
+                last.as_ref()
+                    .map(|(s, _)| serde_json::Value::String(s.clone()))
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            obj.insert(
+                "last_run_error".into(),
+                serde_json::Value::String(last.map(|(_, e)| e).unwrap_or_default()),
+            );
+        }
+        out.push(value);
+    }
+    Ok(Json(serde_json::json!({ "jobs": out })))
 }
 
 pub(crate) async fn jobs_get(

@@ -57,6 +57,7 @@
 mod appgen;
 mod functions;
 mod install;
+mod mcp;
 mod tasks;
 
 use axum::{
@@ -72,8 +73,9 @@ use jm_contracts::{
     AiChatRequest, AiChatResponse, AiConfigRequest, AiConfigResponse, AiStatusResponse, ApiError,
     AppInfo, AppManifest,
     AppRegistryResponse, CollectionListResponse, DocumentResponse, FileResponse, FileUploadRequest,
-    HealthResponse, KvEntry, KvListResponse, KvPutRequest, PROTOCOL_VERSION, normalize_permission,
-    permission_granted, valid_project_id,
+    HealthResponse, KvEntry, KvListResponse, KvPutRequest, PLAYGROUND_PERMISSIONS,
+    PLAYGROUND_PROJECT, PROTOCOL_VERSION, PlaygroundTokenRequest, PlaygroundTokenResponse,
+    normalize_permission, permission_granted, valid_project_id,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -299,6 +301,66 @@ fn app_token(master: &str, manifest: &AppManifest) -> String {
     format!("jm_app_{}", sha256_hex(material.as_bytes()))
 }
 
+/// Synthetic manifest for the Playground sandbox project
+/// (`base://playground` in the shell). It is not an installed
+/// app and never appears in the registry; it only exists so the
+/// auth checks can bind a capability token to the sandbox
+/// project with the full data permission set. The token itself
+/// is handed out solely via the master-only
+/// `POST /api/playground/token` (the shell host keeps it; the
+/// playground page never sees any token).
+pub(crate) fn playground_manifest() -> AppManifest {
+    AppManifest {
+        id: PLAYGROUND_PROJECT.to_string(),
+        name: "Playground 沙盒".to_string(),
+        version: String::new(),
+        description: String::new(),
+        entry: String::new(),
+        permissions: PLAYGROUND_PERMISSIONS.iter().map(|p| p.to_string()).collect(),
+        icon: String::new(),
+        color: String::new(),
+        fetch_hosts: Vec::new(),
+        schedules: Vec::new(),
+        static_app: false,
+        source: "playground".to_string(),
+    }
+}
+
+/// `POST /api/playground/token` (master only): capability token +
+/// approved permissions for the playground sandbox or one
+/// installed app, so the shell can proxy Playground API calls
+/// with exactly the permissions that project has.
+async fn playground_token(
+    State(state): State<AppState>,
+    Json(req): Json<PlaygroundTokenRequest>,
+) -> Result<Json<PlaygroundTokenResponse>, (StatusCode, Json<ApiError>)> {
+    if req.project == PLAYGROUND_PROJECT {
+        let m = playground_manifest();
+        return Ok(Json(PlaygroundTokenResponse {
+            token: app_token(&state.auth.master_token, &m),
+            permissions: m.permissions.clone(),
+            project: req.project,
+            is_app: false,
+        }));
+    }
+    let manifest = state
+        .effective_manifests()
+        .into_iter()
+        .find(|m| m.id == req.project)
+        .ok_or_else(|| {
+            err(
+                StatusCode::NOT_FOUND,
+                "project 不是已安装 APP（Playground 只能选沙盒或已装 APP 的项目）",
+            )
+        })?;
+    Ok(Json(PlaygroundTokenResponse {
+        token: app_token(&state.auth.master_token, &manifest),
+        permissions: manifest.permissions.clone(),
+        project: req.project,
+        is_app: true,
+    }))
+}
+
 fn token_eq(a: &str, b: &str) -> bool {
     // Lengths are not secret; compare contents in constant time.
     if a.len() != b.len() {
@@ -332,7 +394,11 @@ pub(crate) fn scan_manifests_as(apps_dir: &std::path::Path, source: &str) -> Vec
             if valid_project_id(&m.id) {
                 if source == "builtin" {
                     m.source = "builtin".to_string();
-                } else if !source.is_empty() && m.source != "ai" && m.source != "user" {
+                } else if !source.is_empty()
+                    && m.source != "ai"
+                    && m.source != "user"
+                    && m.source != "mcp"
+                {
                     m.source = source.to_string();
                 }
                 out.push(m);
@@ -672,6 +738,7 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
     // manifests count for auth but are not in the registry.
     let mut manifests = state.effective_manifests();
     manifests.extend(appgen::draft_manifests(&state));
+    manifests.push(playground_manifest());
     for m in &manifests {
         if token_eq(&token, &app_token(&state.auth.master_token, m)) {
             if m.id != project {
@@ -707,6 +774,7 @@ pub(crate) fn authenticate(state: &AppState, token: &str) -> Caller {
     }
     let mut manifests = state.effective_manifests();
     manifests.extend(appgen::draft_manifests(state));
+    manifests.push(playground_manifest());
     for m in manifests {
         if token_eq(token, &app_token(&state.auth.master_token, &m)) {
             return Caller::App(m);
@@ -1225,7 +1293,7 @@ async fn doc_get(
     }
 }
 
-fn upsert_doc(
+pub(crate) fn upsert_doc(
     state: &AppState,
     project: &str,
     collection: &str,
@@ -1583,12 +1651,13 @@ fn serve_app_file(
     let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, "no-cache");
-    // AI-generated apps run under a restrictive CSP (no external
-    // loads, same-origin connect only) — see appgen.rs trust model.
+    // AI-generated / MCP-submitted apps run under a restrictive
+    // CSP (no external loads, same-origin connect only) — see
+    // appgen.rs / mcp.rs trust model.
     let is_ai = state
         .manifests()
         .into_iter()
-        .any(|m| m.id == app && m.source == "ai");
+        .any(|m| m.id == app && (m.source == "ai" || m.source == "mcp"));
     if is_ai {
         builder = builder.header("content-security-policy", appgen::AI_APP_CSP);
     }
@@ -1768,6 +1837,15 @@ async fn main() {
             post(install::uninstall_app),
         )
         .route("/api/ai/config", get(ai_config_get).post(ai_config_post))
+        .route("/api/playground/token", post(playground_token))
+        .route("/api/jobs", get(tasks::jobs_all))
+        .route("/api/mcp/call", post(mcp::mcp_call))
+        .route("/api/mcp/status", get(mcp::mcp_status))
+        .route("/api/mcp/config", post(mcp::mcp_config))
+        .route(
+            "/api/mcp/pending/{id}/{decision}",
+            post(mcp::mcp_pending_decision),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             appgen::master_auth,

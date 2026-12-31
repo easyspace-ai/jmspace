@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Package jmspace for Linux (and generic Unix dir layout):
 #   dist-package/jmspace-<version>-linux-<arch>/
-#     base-shell  base_shell_helper  jm-daemon   (binaries)
+#     base-shell  base_shell_helper  jm-daemon  jm-mcp (binaries)
 #     libcef.so + *.pak/*.dat/locales/...        (CEF runtime)
 #     apps/{notes,bitable,todo}/                 (built-in apps)
 #     jmspace.sh                                 (launcher wrapper)
@@ -40,7 +40,7 @@ if [ "${SKIP_BUILD:-}" != "1" ]; then
   RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN" \
     cargo build --workspace --release
 fi
-for bin in base-shell base_shell_helper jm-daemon; do
+for bin in base-shell base_shell_helper jm-daemon jm-mcp; do
   if [ ! -x "target/release/$bin" ]; then
     echo "error: target/release/$bin missing (build first or unset SKIP_BUILD)" >&2
     exit 1
@@ -63,7 +63,7 @@ fi
 # --- assemble ----------------------------------------------------------
 rm -rf "$OUT"
 mkdir -p "$OUT/apps"
-cp target/release/base-shell target/release/base_shell_helper target/release/jm-daemon "$OUT/"
+cp target/release/base-shell target/release/base_shell_helper target/release/jm-daemon target/release/jm-mcp "$OUT/"
 # CEF runtime (skip headers/cmake/import libs — runtime files only)
 for f in "$CEF_PATH"/*.so "$CEF_PATH"/*.so.1 "$CEF_PATH"/*.pak \
          "$CEF_PATH"/*.dat "$CEF_PATH"/*.bin "$CEF_PATH"/*.json \
@@ -93,12 +93,12 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 export LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$DIR/base-shell" "$@"
 EOF
-chmod +x "$OUT/jmspace.sh" "$OUT/base-shell" "$OUT/base_shell_helper" "$OUT/jm-daemon"
+chmod +x "$OUT/jmspace.sh" "$OUT/base-shell" "$OUT/base_shell_helper" "$OUT/jm-daemon" "$OUT/jm-mcp"
 # The CEF dist ships an unstripped libcef.so (~1.4GB); strip the
 # packaged copies (never the CEF_PATH originals) down to ~250MB.
 if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$OUT/base-shell" "$OUT/base_shell_helper" \
-    "$OUT/jm-daemon" "$OUT/libcef.so" 2>/dev/null || true
+    "$OUT/jm-daemon" "$OUT/jm-mcp" "$OUT/libcef.so" 2>/dev/null || true
   [ -f "$OUT/libvk_swiftshader.so" ] && \
     strip --strip-unneeded "$OUT/libvk_swiftshader.so" 2>/dev/null || true
 fi

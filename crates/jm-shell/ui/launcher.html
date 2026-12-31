@@ -79,24 +79,7 @@
   .perm .tag.ok { background: #e6f4ea; color: #137333; }
   .perm .tag.new { background: #fce8e6; color: #a50e0e; }
   .dialog-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
-  .settings {
-    max-width: 900px; margin-top: 36px; background: #fff; border-radius: 16px;
-    padding: 24px; box-shadow: 0 1px 3px rgba(60,64,67,.15);
-  }
-  .settings h2 { font-size: 17px; margin-bottom: 6px; }
-  .settings p { font-size: 13px; color: #5f6368; line-height: 1.6; margin-bottom: 14px; }
-  .settings .row { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
-  .settings label { font-size: 12px; color: #5f6368; display: block; margin-bottom: 4px; }
-  .settings input {
-    padding: 10px 12px; border: 1px solid #dadce0; border-radius: 10px;
-    font-size: 13px; background: #fff; outline: none; width: 100%;
-  }
-  .settings input:focus { border-color: #1a73e8; }
-  .settings .field { flex: 1; min-width: 200px; }
-  .settings .meta { font-size: 12px; color: #80868b; line-height: 1.8; margin-top: 14px; word-break: break-all; }
-  .ai-state { font-size: 13px; margin-bottom: 12px; }
-  .ai-state.ok { color: #137333; }
-  .ai-state.off { color: #b06000; }
+  .quick { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; max-width: 900px; margin-bottom: 28px; }
 </style>
 </head>
 <body>
@@ -108,27 +91,19 @@
     <input id="install-path" placeholder="安装 APP：输入本地目录或 .zip 包的完整路径，如 /Users/me/my-app">
     <button class="primary" id="install-btn">安装 APP</button>
   </div>
-  <div class="grid" id="grid"><div class="empty">正在从 daemon 读取 APP 注册表…</div></div>
-
-  <div class="settings" id="settings">
-    <h2>设置</h2>
-    <p>AI 模型由底座统一保管：密钥只存在本机数据目录的 ai.json（0600），
-       永不下发到 APP 页面。支持 OpenAI 兼容接口与本地 Ollama
-       （如 http://127.0.0.1:11434/v1，模型 qwen2.5:7b，密钥可留空）。</p>
-    <div class="ai-state off" id="ai-state">AI 模型：读取中…</div>
-    <div class="row">
-      <div class="field"><label for="ai-base-url">接口地址 base_url</label>
-        <input id="ai-base-url" placeholder="http://127.0.0.1:11434/v1"></div>
-      <div class="field"><label for="ai-model">模型 model</label>
-        <input id="ai-model" placeholder="qwen2.5:7b"></div>
+  <div class="quick">
+    <div class="card" id="open-playground">
+      <div class="icon" style="background:#7b1fa2">&lt;/&gt;</div>
+      <div class="name">Playground</div>
+      <div class="desc">写 JS 调底座后端：KV、collections、AI、函数、任务，内置示例一键运行</div>
     </div>
-    <div class="row">
-      <div class="field"><label for="ai-api-key">API 密钥（留空表示不修改已保存的密钥）</label>
-        <input id="ai-api-key" type="password" placeholder="sk-…（本地 Ollama 可留空）" autocomplete="off"></div>
-      <button class="primary" id="ai-save" style="align-self:flex-end">保存 AI 配置</button>
+    <div class="card" id="open-settings">
+      <div class="icon" style="background:#5f6368">⚙</div>
+      <div class="name">设置</div>
+      <div class="desc">AI 模型配置与测试连接、APP 管理、任务列表、数据目录</div>
     </div>
-    <div class="meta" id="settings-meta"></div>
   </div>
+  <div class="grid" id="grid"><div class="empty">正在从 daemon 读取 APP 注册表…</div></div>
 
   <div class="overlay" id="overlay">
     <div class="dialog" id="dialog"></div>
@@ -220,53 +195,12 @@
     if (e.key === 'Enter') document.getElementById('install-btn').click();
   });
 
-  var aiFormDirty = false;
-  ['ai-base-url', 'ai-model', 'ai-api-key'].forEach(function (id) {
-    document.getElementById(id).addEventListener('input', function () { aiFormDirty = true; });
-  });
-  document.getElementById('ai-save').onclick = function () {
-    var baseUrl = document.getElementById('ai-base-url').value.trim();
-    var model = document.getElementById('ai-model').value.trim();
-    var apiKey = document.getElementById('ai-api-key').value.trim();
-    if (!baseUrl || !model) {
-      var msg = document.getElementById('message');
-      msg.style.display = 'block';
-      msg.textContent = '请填写接口地址和模型名再保存。';
-      return;
-    }
-    aiFormDirty = false;
-    document.getElementById('ai-api-key').value = '';
-    send({ type: 'save_ai_config', base_url: baseUrl, model: model, api_key: apiKey });
+  document.getElementById('open-settings').onclick = function () {
+    send({ type: 'navigate', input: 'base://settings' });
   };
-
-  function renderSettings(settings, daemonState) {
-    if (!settings) return;
-    var ai = settings.ai;
-    var stateEl = document.getElementById('ai-state');
-    if (!ai) {
-      stateEl.className = 'ai-state off';
-      stateEl.textContent = daemonState === 'failed'
-        ? 'AI 模型：daemon 未运行，配置不可用（先解决上面的 daemon 错误）。'
-        : 'AI 模型：无法读取配置（远程 daemon 需设置 JM_MASTER_TOKEN）。';
-    } else if (ai.configured) {
-      stateEl.className = 'ai-state ok';
-      stateEl.textContent = '● AI 模型已配置：' + (ai.model || '') +
-        (ai.has_api_key ? '（已保存密钥）' : '（无密钥，本地模型）') +
-        (ai.env_override ? '；注意 JM_AI_* 环境变量正在覆盖此配置' : '');
-    } else {
-      stateEl.className = 'ai-state off';
-      stateEl.textContent = '○ AI 模型未配置：填写下面三项保存后，侧边栏自然指令与 AI 功能即可用。';
-    }
-    if (ai && !aiFormDirty) {
-      document.getElementById('ai-base-url').value = ai.base_url || '';
-      document.getElementById('ai-model').value = ai.model || '';
-    }
-    document.getElementById('settings-meta').innerHTML =
-      'jmspace 版本：' + esc(settings.version || '') + '<br>' +
-      '数据目录：' + esc(settings.data_dir || '') + '（项目数据、AI 配置、用户 APP 都在这里，备份拷走整个目录即可）<br>' +
-      '内置 APP 目录：' + esc(settings.apps_dir || '') +
-      (settings.apps_dir_exists ? '' : '（不存在！内置 APP 将为空，请确认安装包完整或设置 JM_APPS_DIR）');
-  }
+  document.getElementById('open-playground').onclick = function () {
+    send({ type: 'navigate', input: 'base://playground' });
+  };
 
   // Shell pushes {daemon:{state,origin,message}, apps:[AppInfo], message, settings} here.
   window.__baseLauncherOnState = function (state) {
@@ -275,9 +209,8 @@
     banner.className = 'daemon ' + (d.state === 'failed' ? 'failed' : 'ok');
     banner.textContent = (d.state === 'failed' ? '⚠ ' : '● ') + (d.message || '') +
       (d.state === 'failed'
-        ? '。APP 与数据暂时不可用；请确认安装包完整（jm-daemon 与外壳同目录）、8787 端口未被占用，或设置 JM_DAEMON_BIN / JM_DAEMON_URL 后重启。数据目录见下方「设置」。'
+        ? '。APP 与数据暂时不可用；请确认安装包完整（jm-daemon 与外壳同目录）、8787 端口未被占用，或设置 JM_DAEMON_BIN / JM_DAEMON_URL 后重启。数据目录见「设置」页。'
         : '');
-    renderSettings(state.settings, d.state);
     var msg = document.getElementById('message');
     if (state.message) {
       msg.style.display = 'block';
@@ -299,6 +232,7 @@
       else if (app.approval_state === 'pending') badge = '<span class="badge pending">待批准权限</span>';
       else if (app.approval_state === 'partial') badge = '<span class="badge pending">有新权限待批准</span>';
       else if (app.source === 'ai') badge = '<span class="badge">AI 生成</span>';
+      else if (app.source === 'mcp') badge = '<span class="badge">外部 AI</span>';
       else if (app.source === 'user') badge = '<span class="badge">用户安装</span>';
       var actions = '';
       if (pending) actions += '<button class="primary" data-act="approve">批准权限</button>';

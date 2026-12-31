@@ -57,6 +57,7 @@ if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force (Join-Path $Out "apps") | Out-Null
 Copy-Item target\bundle\* $Out -Recurse
 Copy-Item target\release\jm-daemon.exe $Out
+Copy-Item target\release\jm-mcp.exe $Out
 foreach ($app in @("notes", "todo")) {
   New-Item -ItemType Directory -Force (Join-Path $Out "apps\$app") | Out-Null
   Copy-Item "apps\$app\manifest.json", "apps\$app\index.html" (Join-Path $Out "apps\$app")

@@ -71,6 +71,8 @@
     <button class="navbtn" id="reload" title="刷新">&#8635;</button>
     <input id="address" placeholder="输入网址或搜索内容" spellcheck="false">
     <button class="navbtn" id="home" title="启动器">&#8962;</button>
+    <button class="navbtn" id="playground" title="Playground：写 JS 调底座后端" style="font-size:12px">&lt;/&gt;</button>
+    <button class="navbtn" id="settings" title="设置">&#9881;</button>
     <button class="navbtn" id="sidebar" title="Agent 侧边栏">&#9776;</button>
   </div>
 <script>
@@ -90,6 +92,8 @@
   document.getElementById('forward').onclick = function(){ send({type:'forward'}); };
   document.getElementById('reload').onclick = function(){ send({type:'reload'}); };
   document.getElementById('home').onclick = function(){ send({type:'navigate', input:'base://launcher'}); };
+  document.getElementById('playground').onclick = function(){ send({type:'navigate', input:'base://playground'}); };
+  document.getElementById('settings').onclick = function(){ send({type:'navigate', input:'base://settings'}); };
   document.getElementById('sidebar').onclick = function(){ send({type:'toggle_sidebar'}); };
 
   function render() {

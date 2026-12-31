@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Playground</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg, #f8fafd 0%, #e8eef7 100%);
+    color: #202124; display: flex; flex-direction: column; padding: 20px 24px;
+  }
+  h1 { font-size: 22px; font-weight: 600; }
+  p.sub { color: #5f6368; font-size: 13px; margin: 4px 0 14px; }
+  .bar {
+    display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;
+  }
+  .bar label { font-size: 12px; color: #5f6368; }
+  select, input[type="text"] {
+    padding: 8px 10px; border: 1px solid #dadce0; border-radius: 9px;
+    font-size: 13px; background: #fff; outline: none; max-width: 230px;
+  }
+  button {
+    padding: 9px 16px; border: 0; border-radius: 9px; cursor: pointer;
+    font-size: 13px; background: #e8eaed; color: #202124;
+  }
+  button.primary { background: #1a73e8; color: #fff; }
+  button:hover { filter: brightness(.97); }
+  button:disabled { opacity: .55; cursor: default; }
+  .ctx {
+    border-radius: 10px; padding: 10px 14px; font-size: 13px; line-height: 1.6;
+    margin-bottom: 12px; background: #e6f4ea; color: #137333;
+  }
+  .ctx.app { background: #fef7e0; color: #b06000; }
+  .ctx.error { background: #fce8e6; color: #a50e0e; }
+  .ctx .tag {
+    font-size: 11px; border-radius: 999px; padding: 2px 8px;
+    background: rgba(255,255,255,.65); margin-right: 4px; white-space: nowrap;
+  }
+  .main { flex: 1; display: flex; gap: 14px; min-height: 0; }
+  .pane {
+    flex: 1; display: flex; flex-direction: column; background: #fff;
+    border-radius: 14px; box-shadow: 0 1px 3px rgba(60,64,67,.15); overflow: hidden;
+    min-width: 0;
+  }
+  .pane h2 {
+    font-size: 13px; font-weight: 600; color: #5f6368; padding: 10px 14px;
+    border-bottom: 1px solid #e8eaed; display: flex; justify-content: space-between;
+  }
+  .editor-wrap { flex: 1; display: flex; min-height: 0; }
+  #gutter {
+    padding: 12px 8px 12px 12px; text-align: right; color: #bdc1c6;
+    font: 13px/1.55 ui-monospace, Menlo, Consolas, monospace;
+    overflow: hidden; user-select: none; background: #f8f9fa; min-width: 44px; white-space: pre;
+  }
+  #code {
+    flex: 1; border: 0; outline: none; resize: none; padding: 12px;
+    font: 13px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre;
+  }
+  #output {
+    flex: 1; overflow: auto; padding: 12px 14px;
+    font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
+    word-break: break-all;
+  }
+  #output .log { color: #202124; }
+  #output .ret { color: #174ea6; }
+  #output .err { color: #a50e0e; }
+  #output .meta { color: #80868b; }
+</style>
+</head>
+<body>
+  <h1>Playground</h1>
+  <p class="sub">写 JS 直接调底座后端验证：代码里可用 <code>base</code>（kv / collection / files / ai / fn / tasks / health），
+     支持 await 与 return，console.log 输出到右侧。运行：按钮或 Cmd/Ctrl+Enter。令牌只在宿主进程，页面拿不到。</p>
+
+  <div class="bar">
+    <label for="project">目标 project</label>
+    <select id="project"><option value="playground">playground（沙盒）</option></select>
+    <label for="example">内置示例</label>
+    <select id="example"><option value="">选择示例载入…</option></select>
+    <label for="snippet">我的片段</label>
+    <select id="snippet"><option value="">选择片段载入…</option></select>
+    <input type="text" id="snippet-name" placeholder="片段名" style="width:120px">
+    <button id="snippet-save">保存片段</button>
+    <button id="snippet-delete">删除片段</button>
+    <span style="flex:1"></span>
+    <button id="clear">清空输出</button>
+    <button class="primary" id="run">▶ 运行</button>
+  </div>
+  <div class="ctx" id="ctx">正在连接底座…</div>
+
+  <div class="main">
+    <div class="pane">
+      <h2><span>代码（async 作用域，可 await / return）</span><span>base.project = 当前 project</span></h2>
+      <div class="editor-wrap">
+        <div id="gutter">1</div>
+        <textarea id="code" spellcheck="false"></textarea>
+      </div>
+    </div>
+    <div class="pane">
+      <h2><span>输出控制台</span><span id="elapsed"></span></h2>
+      <div id="output"></div>
+    </div>
+  </div>
+
+<script>
+  function send(cmd) { console.log("__BASE_CMD__" + JSON.stringify(cmd)); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  // ---- bridge transport: host proxies with the capability token ----
+  var nextReqId = 1;
+  var pending = {};
+  window.__basePlaygroundOnResponse = function (r) {
+    var p = pending[r.id];
+    if (!p) return;
+    delete pending[r.id];
+    p.resolve(r);
+  };
+  function reqRaw(project, method, path, body) {
+    return new Promise(function (resolve, reject) {
+      var id = nextReqId++;
+      pending[id] = { resolve: resolve };
+      send({ type: 'playground_request', id: id, project: project,
+             method: method, path: path, body: body === undefined ? null : body });
+      setTimeout(function () {
+        if (pending[id]) {
+          delete pending[id];
+          reject(new Error('请求超时（90 秒）：' + method + ' ' + path));
+        }
+      }, 90000);
+    });
+  }
+
+  // SDK-shaped client (mirrors @jmspace/sdk), over the bridge.
+  function makeBase(project) {
+    var root = '/api/projects/' + encodeURIComponent(project);
+    function parse(r) {
+      if (r.body == null) return null;
+      try { return JSON.parse(r.body); } catch (e) { return r.body; }
+    }
+    async function request(path, method, body) {
+      var r = await reqRaw(project, method || 'GET', root + path, body);
+      if (r.status === 404) return null;
+      var data = parse(r);
+      if (r.status < 200 || r.status >= 300) {
+        throw new Error('jm-daemon ' + r.status + ': ' +
+          ((data && data.error) || r.body || ''));
+      }
+      return r.status === 204 ? null : data;
+    }
+    return {
+      project: project,
+      async health() {
+        var r = await reqRaw(project, 'GET', '/health');
+        if (r.status !== 200) throw new Error('jm-daemon health ' + r.status + ': ' + (r.body || ''));
+        return parse(r);
+      },
+      kv: {
+        async get(key) {
+          var e = await request('/kv/' + encodeURIComponent(key));
+          return e ? e.value : null;
+        },
+        async set(key, value) {
+          var e = await request('/kv/' + encodeURIComponent(key), 'PUT', { value: value });
+          return e.value;
+        },
+        async delete(key) {
+          return (await request('/kv/' + encodeURIComponent(key), 'DELETE')) === null;
+        },
+        async keys() { return (await request('/kv')).keys; }
+      },
+      collection(name) {
+        var base = '/collections/' + encodeURIComponent(name);
+        return {
+          async list() { return (await request(base)).documents; },
+          async get(id) {
+            var e = await request(base + '/' + encodeURIComponent(id));
+            return e ? e.document : null;
+          },
+          async put(id, document) {
+            var e = await request(base + '/' + encodeURIComponent(id), 'PUT', document);
+            return e.document;
+          },
+          async create(document) {
+            var e = await request(base, 'POST', document);
+            return e.document;
+          },
+          async delete(id) {
+            return (await request(base + '/' + encodeURIComponent(id), 'DELETE')) === null;
+          }
+        };
+      },
+      files: {
+        async upload(name, dataUrl) {
+          return request('/files', 'POST', { name: name, data: dataUrl });
+        },
+        // idOrUrl: upload 返回的 id 或 url。文本文件返回 {text}，二进制返回 {base64}。
+        async download(idOrUrl) {
+          var path = String(idOrUrl);
+          if (path.indexOf('/api/') !== 0) {
+            path = root + '/files/' + encodeURIComponent(path);
+          }
+          var r = await reqRaw(project, 'GET', path);
+          if (r.status < 200 || r.status >= 300) {
+            throw new Error('jm-daemon ' + r.status + ': ' + (r.body || ''));
+          }
+          return { content_type: r.content_type, text: r.body, base64: r.body_base64 };
+        }
+      },
+      async fn(path, opts) {
+        opts = opts || {};
+        var clean = path.charAt(0) === '/' ? path : '/' + path;
+        var r = await reqRaw(project, opts.method || 'GET', root + '/fn' + clean, opts.body);
+        var data = parse(r);
+        if (r.status < 200 || r.status >= 300) {
+          throw new Error('jm-daemon ' + r.status + ': ' +
+            ((data && data.error) || r.body || ''));
+        }
+        return data;
+      },
+      tasks: {
+        async create(job) { return request('/jobs', 'POST', job); },
+        async list() { return (await request('/jobs')).jobs; },
+        async get(id) { return request('/jobs/' + encodeURIComponent(id)); },
+        async delete(id) {
+          return (await request('/jobs/' + encodeURIComponent(id), 'DELETE')) === null;
+        },
+        async run(id) { return request('/jobs/' + encodeURIComponent(id) + '/run', 'POST'); },
+        async runs(id, limit) {
+          return (await request('/jobs/' + encodeURIComponent(id) +
+            '/runs?limit=' + (limit || 20))).runs;
+        }
+      },
+      ai: {
+        async status() {
+          var r = await reqRaw(project, 'GET', '/api/ai/status');
+          var data = parse(r);
+          if (r.status !== 200) {
+            throw new Error('jm-daemon ' + r.status + ': ' + ((data && data.error) || r.body || ''));
+          }
+          return data;
+        },
+        async chat(messages, opts) {
+          opts = opts || {};
+          var body = { messages: messages };
+          if (opts.temperature !== undefined) body.temperature = opts.temperature;
+          if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
+          var r = await reqRaw(project, 'POST', '/api/ai/chat', body);
+          var data = parse(r);
+          if (r.status !== 200) {
+            throw new Error('jm-daemon ' + r.status + ': ' + ((data && data.error) || r.body || ''));
+          }
+          return data.content;
+        }
+      }
+    };
+  }
+
+  var currentProject = 'playground';
+  var PERM_LABELS = {
+    'data.kv': 'KV 数据', 'data.collections': '文档数据', 'files': '文件',
+    'ai.chat': 'AI 网关', 'functions': '后端函数', 'tasks': '定时任务'
+  };
+
+  window.__basePlaygroundOnState = function (state) {
+    var select = document.getElementById('project');
+    var wanted = state.project || currentProject;
+    var options = ['<option value="playground">playground（沙盒）</option>'];
+    (state.apps || []).forEach(function (app) {
+      options.push('<option value="' + esc(app.id) + '">' +
+        esc(app.icon || '🧩') + ' ' + esc(app.name) + '（' + esc(app.id) + ' 项目）</option>');
+    });
+    select.innerHTML = options.join('');
+    select.value = wanted;
+    if (select.value !== wanted) select.value = 'playground';
+    currentProject = select.value;
+
+    var ctx = document.getElementById('ctx');
+    if (state.error) {
+      ctx.className = 'ctx error';
+      ctx.textContent = '⚠ 无法取得 ' + currentProject + ' 的能力令牌：' + state.error;
+      return;
+    }
+    var perms = (state.permissions || []).map(function (p) {
+      return '<span class="tag">' + esc(PERM_LABELS[p] || p) + ' ' + esc(p) + '</span>';
+    }).join('');
+    if (state.is_app) {
+      ctx.className = 'ctx app';
+      ctx.innerHTML = '⚠ 当前 project：<b>' + esc(currentProject) + '</b>（真实 APP 数据，写操作立即生效）' +
+        ' · 已批准权限：' + (perms || '无（所有数据调用都会 403）');
+    } else {
+      ctx.className = 'ctx';
+      ctx.innerHTML = '● 当前 project：<b>playground</b>（沙盒，与真实 APP 数据隔离）· 权限：' + perms;
+    }
+  };
+  document.getElementById('project').addEventListener('change', function () {
+    currentProject = this.value;
+    send({ type: 'playground_select', project: currentProject });
+  });
+
+  // ---- built-in examples ----
+  function lines() { return Array.prototype.join.call(arguments, '\n'); }
+  var EXAMPLES = [
+    { id: 'health', name: '健康检查', project: 'playground', code: lines(
+      '// 健康检查：daemon 是否在线、版本与协议',
+      'const h = await base.health();',
+      'console.log("daemon 状态:", h);',
+      'const ai = await base.ai.status();',
+      'console.log("AI 网关:", ai);',
+      'return h;'
+    )},
+    { id: 'kv', name: 'KV 读写删', project: 'playground', code: lines(
+      '// KV：每 project 一个 SQLite，键值任意 JSON',
+      'await base.kv.set("settings", { theme: "dark", fontSize: 14 });',
+      'console.log("读回:", await base.kv.get("settings"));',
+      'await base.kv.set("counter", 41);',
+      'await base.kv.set("counter", (await base.kv.get("counter")) + 1);',
+      'console.log("counter 自增后:", await base.kv.get("counter"));',
+      'console.log("全部键:", await base.kv.keys());',
+      'await base.kv.delete("counter");',
+      'console.log("删除后 counter:", await base.kv.get("counter"));'
+    )},
+    { id: 'collections', name: 'Collections 增删查', project: 'playground', code: lines(
+      '// 文档集合：按集合名分组的 JSON 文档（APP 的主要数据形态）',
+      'const customers = base.collection("customers");',
+      'const a = await customers.create({ id: "cust-zhangsan", name: "张三", company: "甲公司", status: "跟进中" });',
+      'const b = await customers.create({ id: "cust-lisi", name: "李四", company: "乙公司", status: "潜在" });',
+      'console.log("已创建:", a.id, b.id);',
+      'console.log("全部客户:", await customers.list());',
+      'await customers.put(a.id, { ...a, status: "已成交" });',
+      'console.log("更新后:", await customers.get(a.id));',
+      'await customers.delete(b.id);',
+      'console.log("删除李四后剩余:", (await customers.list()).length, "条");'
+    )},
+    { id: 'files', name: '文件上传下载', project: 'playground', code: lines(
+      '// 文件：data URL 上传，按 project 隔离存储',
+      'const text = "你好，jmspace Playground！\\n这是上传测试文件。";',
+      'const dataUrl = "data:text/plain;base64," + btoa(unescape(encodeURIComponent(text)));',
+      'const f = await base.files.upload("hello.txt", dataUrl);',
+      'console.log("上传结果:", f);',
+      'const down = await base.files.download(f.id);',
+      'console.log("下载内容:", down.text);'
+    )},
+    { id: 'ai', name: 'AI 对话', project: 'playground', code: lines(
+      '// AI 网关：模型与密钥由底座保管（设置页配置），APP 只发消息',
+      'const status = await base.ai.status();',
+      'console.log("AI 状态:", status);',
+      'if (!status.configured) {',
+      '  console.log("尚未配置模型：到 设置 → AI 模型 填写后重试。");',
+      '} else {',
+      '  const reply = await base.ai.chat([',
+      '    { role: "system", content: "你是一个简洁的助手。" },',
+      '    { role: "user", content: "用一句话介绍本地应用底座。" }',
+      '  ]);',
+      '  console.log("模型回复:", reply);',
+      '}'
+    )},
+    { id: 'fn', name: '调用 bitable /fn/stats', project: 'bitable', code: lines(
+      '// 后端 JS 函数：apps/bitable/functions/stats.js 注册的 GET /stats',
+      '// 注意已自动切换到 bitable project（函数只属于它自己的 APP）',
+      'const stats = await base.fn("/stats");',
+      'console.log("多维表格统计:", JSON.stringify(stats, null, 2));',
+      'return stats;'
+    )},
+    { id: 'tasks', name: '创建间隔任务并看 runs', project: 'bitable', code: lines(
+      '// 任务引擎：每 2 秒触发 bitable 的 statsSnapshot 处理函数，',
+      '// 等几秒看运行记录，最后删掉这个演示任务。',
+      '// （已自动切换到 bitable project：处理函数在它的 functions/ 里）',
+      'const job = await base.tasks.create({',
+      '  name: "playground-demo",',
+      '  kind: "function",',
+      '  schedule: { interval_secs: 2 },',
+      '  params: { function: "statsSnapshot" }',
+      '});',
+      'console.log("已创建任务:", job.id, "下次运行:", new Date(job.next_run_at * 1000).toLocaleTimeString());',
+      'await new Promise(r => setTimeout(r, 4500));',
+      'const runs = await base.tasks.runs(job.id, 5);',
+      'console.log("运行记录:", runs.map(r => r.status + " " + (r.log || []).join(" ")));',
+      'await base.tasks.delete(job.id);',
+      'console.log("演示任务已删除。");'
+    )}
+  ];
+  var exampleSelect = document.getElementById('example');
+  EXAMPLES.forEach(function (ex) {
+    var opt = document.createElement('option');
+    opt.value = ex.id;
+    opt.textContent = ex.name;
+    exampleSelect.appendChild(opt);
+  });
+  exampleSelect.addEventListener('change', function () {
+    var id = this.value;
+    var ex = EXAMPLES.filter(function (e) { return e.id === id; })[0];
+    this.value = '';
+    if (!ex) return;
+    setCode(ex.code);
+    if (ex.project && ex.project !== currentProject) {
+      currentProject = ex.project;
+      document.getElementById('project').value = ex.project;
+      send({ type: 'playground_select', project: ex.project });
+      print('meta', '示例「' + ex.name + '」已切换到 ' + ex.project + ' project。');
+    }
+  });
+
+  // ---- editor ----
+  var codeEl = document.getElementById('code');
+  var gutterEl = document.getElementById('gutter');
+  function syncGutter() {
+    var n = codeEl.value.split('\n').length;
+    var out = [];
+    for (var i = 1; i <= n; i++) out.push(i);
+    gutterEl.textContent = out.join('\n');
+    gutterEl.scrollTop = codeEl.scrollTop;
+  }
+  function setCode(code) {
+    codeEl.value = code;
+    syncGutter();
+    codeEl.focus();
+  }
+  codeEl.addEventListener('input', syncGutter);
+  codeEl.addEventListener('scroll', function () { gutterEl.scrollTop = codeEl.scrollTop; });
+  codeEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      var start = codeEl.selectionStart;
+      codeEl.setRangeText('  ', start, codeEl.selectionEnd, 'end');
+      syncGutter();
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      runCode();
+    }
+  });
+
+  // ---- output ----
+  var outputEl = document.getElementById('output');
+  function fmt(v) {
+    if (typeof v === 'string') return v;
+    if (v instanceof Error) return v.message;
+    try {
+      var s = JSON.stringify(v, null, 2);
+      return s === undefined ? String(v) : s;
+    } catch (e) { return String(v); }
+  }
+  function print(cls, text) {
+    var div = document.createElement('div');
+    div.className = cls;
+    div.textContent = text;
+    outputEl.appendChild(div);
+    outputEl.scrollTop = outputEl.scrollHeight;
+  }
+  document.getElementById('clear').onclick = function () {
+    outputEl.innerHTML = '';
+    document.getElementById('elapsed').textContent = '';
+  };
+
+  var running = false;
+  async function runCode() {
+    if (running) return;
+    running = true;
+    var runBtn = document.getElementById('run');
+    runBtn.disabled = true;
+    runBtn.textContent = '运行中…';
+    var started = performance.now();
+    var project = currentProject;
+    print('meta', '── 运行 @ ' + project + ' ──');
+    var fakeConsole = {
+      log: function () { print('log', Array.prototype.map.call(arguments, fmt).join(' ')); },
+      info: function () { print('log', Array.prototype.map.call(arguments, fmt).join(' ')); },
+      warn: function () { print('err', Array.prototype.map.call(arguments, fmt).join(' ')); },
+      error: function () { print('err', Array.prototype.map.call(arguments, fmt).join(' ')); }
+    };
+    try {
+      var fn = new Function('base', 'console',
+        'return (async () => {\n' + codeEl.value + '\n})();');
+      var result = await Promise.race([
+        fn(makeBase(project), fakeConsole),
+        new Promise(function (_, reject) {
+          setTimeout(function () { reject(new Error('运行超时（90 秒）')); }, 90000);
+        })
+      ]);
+      if (result !== undefined) print('ret', '⇐ ' + fmt(result));
+    } catch (e) {
+      print('err', '✗ ' + (e && e.message ? e.message : String(e)));
+    } finally {
+      var ms = Math.round(performance.now() - started);
+      document.getElementById('elapsed').textContent = '耗时 ' + ms + ' ms';
+      print('meta', '── 结束，耗时 ' + ms + ' ms ──');
+      running = false;
+      runBtn.disabled = false;
+      runBtn.textContent = '▶ 运行';
+    }
+  }
+  document.getElementById('run').onclick = runCode;
+
+  // ---- snippets: stored in the playground sandbox KV ----
+  var snippetBase = makeBase('playground');
+  async function refreshSnippets() {
+    try {
+      var keys = await snippetBase.kv.keys();
+      var names = keys.filter(function (k) { return k.indexOf('snippet:') === 0; })
+        .map(function (k) { return k.slice('snippet:'.length); }).sort();
+      var select = document.getElementById('snippet');
+      select.innerHTML = '<option value="">选择片段载入…</option>' + names.map(function (n) {
+        return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+      }).join('');
+    } catch (e) {
+      print('err', '读取片段列表失败：' + e.message);
+    }
+  }
+  document.getElementById('snippet').addEventListener('change', async function () {
+    var name = this.value;
+    this.value = '';
+    if (!name) return;
+    var code = await snippetBase.kv.get('snippet:' + name);
+    if (typeof code === 'string') {
+      setCode(code);
+      document.getElementById('snippet-name').value = name;
+      print('meta', '已载入片段「' + name + '」。');
+    }
+  });
+  document.getElementById('snippet-save').onclick = async function () {
+    var name = document.getElementById('snippet-name').value.trim();
+    if (!name) {
+      print('err', '先填写片段名再保存。');
+      document.getElementById('snippet-name').focus();
+      return;
+    }
+    try {
+      await snippetBase.kv.set('snippet:' + name, codeEl.value);
+      print('meta', '片段「' + name + '」已保存到 playground 沙盒 KV。');
+      refreshSnippets();
+    } catch (e) { print('err', '保存片段失败：' + e.message); }
+  };
+  document.getElementById('snippet-delete').onclick = async function () {
+    var name = document.getElementById('snippet-name').value.trim();
+    if (!name) {
+      print('err', '先填写要删除的片段名（或从下拉载入）。');
+      return;
+    }
+    try {
+      await snippetBase.kv.delete('snippet:' + name);
+      print('meta', '片段「' + name + '」已删除。');
+      refreshSnippets();
+    } catch (e) { print('err', '删除片段失败：' + e.message); }
+  };
+
+  setCode(EXAMPLES[0].code);
+  send({ type: 'ready' });
+  send({ type: 'playground_select', project: 'playground' });
+  refreshSnippets();
+</script>
+</body>
+</html>

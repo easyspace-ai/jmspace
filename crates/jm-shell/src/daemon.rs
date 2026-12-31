@@ -184,6 +184,88 @@ pub fn master_token() -> Option<String> {
     if token.is_empty() { None } else { Some(token) }
 }
 
+/// Byte-level variant of `http_request_json` for the Playground
+/// proxy (file downloads are binary). Returns
+/// (status, content_type, body_bytes).
+pub fn http_request_full(
+    method: &str,
+    origin: &str,
+    path: &str,
+    token: &str,
+    json_body: &str,
+    timeout_secs: u64,
+) -> Option<(u16, String, Vec<u8>)> {
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))?
+        .trim_end_matches('/');
+    let mut stream = TcpStream::connect(authority).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(timeout_secs)))
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(timeout_secs)))
+        .ok()?;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw: Vec<u8> = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+    let content_type = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let body = &raw[split..];
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk_bytes(body)
+    } else {
+        body.to_vec()
+    };
+    Some((status, content_type, body))
+}
+
+fn dechunk_bytes(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let Ok(size) =
+            usize::from_str_radix(String::from_utf8_lossy(&rest[..nl]).trim(), 16)
+        else {
+            break;
+        };
+        let tail = &rest[nl + 2..];
+        if size == 0 || tail.len() < size {
+            break;
+        }
+        out.extend_from_slice(&tail[..size]);
+        rest = tail[size..].strip_prefix(b"\r\n").unwrap_or(&tail[size..]);
+    }
+    out
+}
+
 fn dechunk(body: &str) -> String {
     let mut out = String::new();
     let mut rest = body;
@@ -458,6 +540,47 @@ pub fn master_get(path: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&resp).ok()
 }
 
+/// Locate the jm-mcp binary for the settings page's client-config
+/// snippet: explicit env, next to the shell binary (packaged
+/// layout), bundle-relative spots, dev target dirs, then PATH
+/// name as a last resort (the snippet still works if jm-mcp is
+/// installed on PATH).
+pub fn mcp_command() -> String {
+    if let Ok(p) = std::env::var("JM_MCP_BIN") {
+        if !p.trim().is_empty() {
+            return p;
+        }
+    }
+    let name = if cfg!(windows) { "jm-mcp.exe" } else { "jm-mcp" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [
+                dir.join(name),
+                dir.join("..").join(name),
+                dir.join("../Resources").join(name),
+                dir.join("../Helpers").join(name),
+            ] {
+                if cand.is_file() {
+                    return cand.to_string_lossy().into_owned();
+                }
+            }
+            let mut anc = dir.to_path_buf();
+            for _ in 0..4 {
+                for profile in ["debug", "release"] {
+                    let cand = anc.join("target").join(profile).join(name);
+                    if cand.is_file() {
+                        return cand.to_string_lossy().into_owned();
+                    }
+                }
+                if !anc.pop() {
+                    break;
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
 /// Settings snapshot for the launcher: version, data/apps dirs,
 /// and AI config state (never the key). Fetched by the shell so
 /// the page needs no daemon connection of its own.
@@ -469,7 +592,66 @@ pub fn settings_json() -> serde_json::Value {
         "apps_dir": apps_dir.to_string_lossy(),
         "apps_dir_exists": apps_dir.is_dir(),
         "ai": master_get("/api/ai/config"),
+        "mcp_command": mcp_command(),
     })
+}
+
+/// Live health probe for the settings page (parsed /health body,
+/// None when the daemon does not answer).
+pub fn health_json() -> Option<serde_json::Value> {
+    http_get(&origin(), "/health").and_then(|b| serde_json::from_str(&b).ok())
+}
+
+/// Capability tokens for Playground projects, cached host-side.
+/// Approval changes rotate an app's token; the proxy refetches on
+/// a 401, so a stale entry self-heals.
+fn playground_token_cache(
+) -> &'static Mutex<std::collections::HashMap<String, (String, Vec<String>, bool)>> {
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<String, (String, Vec<String>, bool)>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Resolve (token, approved permissions, is_app) for a Playground
+/// project via the daemon's master-only endpoint. The token stays
+/// in this process; only permissions reach the page.
+pub fn playground_token(
+    project: &str,
+    force_refresh: bool,
+) -> Result<(String, Vec<String>, bool), String> {
+    if !force_refresh {
+        if let Some(hit) = playground_token_cache()
+            .lock()
+            .expect("playground token cache")
+            .get(project)
+        {
+            return Ok(hit.clone());
+        }
+    }
+    let v = master_post(
+        "/api/playground/token",
+        &serde_json::json!({ "project": project }),
+        10,
+    )?;
+    let token = v
+        .get("token")
+        .and_then(|t| t.as_str())
+        .ok_or("daemon 未返回能力令牌")?
+        .to_string();
+    let permissions: Vec<String> = v
+        .get("permissions")
+        .and_then(|p| serde_json::from_value(p.clone()).ok())
+        .unwrap_or_default();
+    let is_app = v.get("is_app").and_then(|b| b.as_bool()).unwrap_or(false);
+    playground_token_cache()
+        .lock()
+        .expect("playground token cache")
+        .insert(
+            project.to_string(),
+            (token.clone(), permissions.clone(), is_app),
+        );
+    Ok((token, permissions, is_app))
 }
 
 /// Per-app origin URL derived from the daemon origin:

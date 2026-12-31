@@ -5,6 +5,7 @@ members = [
     "crates/jm-daemon",
     "crates/jm-shell",
     "crates/jm-headless",
+    "crates/jm-mcp",
 ]
 
 [workspace.package]
