@@ -1,0 +1,1 @@
+{"description":"jmspace app SDK: talk to the jm-daemon backend from app frontends","exports":{".":"./src/index.js"},"license":"MIT OR Apache-2.0","main":"src/index.js","name":"@jmspace/sdk","type":"module","version":"0.1.0"}

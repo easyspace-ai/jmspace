@@ -1,0 +1,10 @@
+{
+  "id": "notes",
+  "name": "笔记",
+  "version": "0.0.0",
+  "description": "Notion 类笔记，数据存底座",
+  "entry": "index.html",
+  "permissions": [
+    "kv"
+  ]
+}

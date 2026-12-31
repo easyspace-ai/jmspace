@@ -1,0 +1,16 @@
+[package]
+name = "jm-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "jmspace BaaS daemon: standalone-deployable backend (data API, JS functions, tasks)"
+
+# Dependency discipline: the daemon depends only on jm-contracts,
+# never on jm-shell, so it can run alone on a server.
+[dependencies]
+jm-contracts = { path = "../jm-contracts" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true

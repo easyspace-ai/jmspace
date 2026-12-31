@@ -1,0 +1,11 @@
+[package]
+name = "jm-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "jmspace headless execution layer (Obscura wrapper, interface only for now)"
+
+[dependencies]
+jm-contracts = { path = "../jm-contracts" }
+serde.workspace = true
+serde_json.workspace = true

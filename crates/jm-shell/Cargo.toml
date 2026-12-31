@@ -1,0 +1,46 @@
+[package]
+name = "jm-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local app base desktop shell: pure-Rust host + CEF browser views"
+
+[lib]
+name = "base_shell"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "base-shell"
+path = "src/main.rs"
+
+[[bin]]
+name = "base_shell_helper"
+path = "src/bin/base_shell_helper.rs"
+
+[features]
+default = ["sandbox"]
+sandbox = ["cef/sandbox"]
+
+[package.metadata.cef.bundle]
+helper_name = "base_shell_helper"
+resources_path = "ui"
+
+# Dependency discipline: jm-shell talks to jm-daemon over HTTP/WS
+# only; it must never link jm-daemon internals.
+[dependencies]
+cef = { version = "158", features = ["build-util"] }
+jm-contracts = { path = "../jm-contracts" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSResponder",
+    "NSUserInterfaceValidation",
+    "NSView",
+    "NSWindow",
+] }

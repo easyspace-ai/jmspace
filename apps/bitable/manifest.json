@@ -1,0 +1,10 @@
+{
+  "id": "bitable",
+  "name": "多维表格",
+  "version": "0.0.0",
+  "description": "飞书多维表格类数据工具",
+  "entry": "index.html",
+  "permissions": [
+    "kv"
+  ]
+}

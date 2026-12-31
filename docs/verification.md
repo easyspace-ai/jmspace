@@ -47,3 +47,16 @@
 3. 新建/切换/关闭标签，侧边栏开关，拖拽窗口 resize。
 4. 打开真实网站（如 bilibili / 知乎）看加载与滚动。
 5. Cmd+Q 退出是否干净、Dock 图标点击是否恢复窗口。
+
+## Workspace 重构验证（2026-12-31）
+
+- 结构：jmspace monorepo，crates/jm-contracts、jm-daemon、jm-shell、
+  jm-headless + packages/sdk + apps/{notes,bitable,todo} 占位。
+- `cargo build --workspace` 零警告；`cargo test --workspace` 4 passed。
+- jm-daemon 独立启动（无 shell）：/health、KV PUT/GET/LIST/DELETE、
+  按项目分 SQLite 文件隔离、非法 project id 400、删后 404 均 curl 验证；
+  @jmspace/sdk 用 node 实测 health/kv 通过。
+- jm-shell 迁移后 xvfb 真实启动：CDP 见 base://launcher、base://shell、
+  base://sidebar 三视图，启动器截图 docs/screenshots/08-workspace-launcher.png。
+- 未验证：Mac 打包新路径（bundle metadata/ui/mac/OsEventArg 已保留适配，
+  需 Mac 实机）、Windows 构建、CI 实际运行。

@@ -4,3 +4,5 @@ cef-cache/
 *.exe
 .DS_Store
 __pycache__/
+jm-data/
+node_modules/

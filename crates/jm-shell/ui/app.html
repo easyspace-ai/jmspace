@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>APP 占位</title>
+<style>
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #fff; color: #202124; padding: 64px 48px;
+  }
+  h1 { font-size: 26px; margin-bottom: 12px; }
+  p { color: #5f6368; line-height: 1.8; font-size: 14px; max-width: 640px; }
+  code { background: #f1f3f4; padding: 2px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1 id="title">APP</h1>
+  <p>这是内置 APP 的占位页（<code id="url"></code>）。S3 接入 base-daemon 后，
+     这里将运行真实的静态 APP，前端经 base-sdk 调用底座的 KV / 文档 / SQL / 任务 / AI API，
+     数据按项目隔离保存在底座中。</p>
+<script>
+  var names = { notes:'笔记', table:'多维表格', todo:'待办' };
+  var m = location.pathname.match(/\/app\/(\w+)/);
+  var id = m ? m[1] : '';
+  document.title = (names[id] || id || 'APP') + ' · 占位';
+  document.getElementById('title').textContent = (names[id] || id || 'APP') + '（占位）';
+  document.getElementById('url').textContent = location.href;
+</script>
+</body>
+</html>

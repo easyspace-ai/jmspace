@@ -1,11 +1,44 @@
-# base-shell
+# jmspace
 
-本地应用底座的桌面外壳：纯 Rust 宿主 + CEF（Chromium）浏览器视图。
-不用系统 WebView，不绑 Tauri 框架（只借 Tauri 团队维护的
-[cef-rs](https://github.com/tauri-apps/cef-rs) 绑定）。
+本地应用底座 monorepo：浏览器外壳 + 可独立部署的 BaaS 后端 +
+无头执行层 + APP SDK。一个 repo、多个 crate，边界按未来拆 repo
+的线画（依赖纪律见下）。
 
-当前阶段：**S0+S1 基础浏览器**。后续切片：S2 Agent 经 CDP 操作标签页、
-S3 base-daemon（APP 安装/数据 API）、S4 无头任务引擎。
+```
+jmspace/
+  crates/
+    jm-contracts/  # 协议与共享类型：manifest、桥命令、Daemon API（无业务逻辑）
+    jm-daemon/     # BaaS 后端，独立二进制，可脱离浏览器部署到服务器
+    jm-shell/      # CEF 浏览器外壳（纯 Rust 宿主 + Chromium 视图）
+    jm-headless/   # 无头执行层（Obscura 封装，当前为接口占位）
+  packages/sdk/    # JS SDK，APP 开发者面对的契约
+  apps/            # 内置 APP（notes / bitable / todo，占位）
+  docs/ scripts/   # 验证记录与 CDP 脚本
+```
+
+依赖纪律：`jm-daemon` 只依赖 `jm-contracts`，绝不依赖
+`jm-shell`；`jm-shell` 只经 HTTP/WS 协议连 Daemon，不链接其
+内部代码；APP 只依赖 SDK 契约。三种部署形态：本地外壳+本地
+Daemon、只跑 Daemon 二进制在服务器（普通浏览器访问 APP）、
+本地外壳连远程 Daemon。
+
+当前阶段：**S0+S1 基础浏览器 + Daemon 最小骨架**（健康检查、
+按项目隔离的 KV）。后续切片：S2 Agent 经 CDP 操作标签页、
+S3 APP 安装/数据 API 完整化、S4 无头任务引擎。
+
+## jm-daemon（独立部署验证）
+
+```sh
+cargo run -p jm-daemon -- --addr 127.0.0.1:8787 --data-dir ./jm-data
+# 或环境变量 JM_DAEMON_ADDR / JM_DATA_DIR
+curl http://127.0.0.1:8787/health
+curl -X PUT http://127.0.0.1:8787/api/projects/crm/kv/settings \
+  -H 'content-type: application/json' -d '{"value":{"theme":"dark"}}'
+curl http://127.0.0.1:8787/api/projects/crm/kv/settings
+```
+
+每项目一个 SQLite 文件（`<data-dir>/projects/<project>.db`），
+物理隔离。APP 侧用 `packages/sdk` 的 `createClient({project})`。
 
 ## 架构
 
@@ -26,14 +59,14 @@ S3 base-daemon（APP 安装/数据 API）、S4 无头任务引擎。
         CEF 子进程: renderer / GPU / utility (helper)
 ```
 
-- 外壳 UI 页面在 `ui/`，编译时嵌入二进制，经自定义 `base://` scheme 托管
+- 外壳 UI 页面在 `crates/jm-shell/ui/`，编译时嵌入二进制，经自定义 `base://` scheme 托管
   （`base://shell`、`base://launcher`、`base://sidebar`、`base://app/<id>`）。
 - 每个标签是独立的 CEF BrowserView（Alloy style），弹窗转为新标签。
 - 快捷键：Ctrl/Cmd+T 新标签、Ctrl/Cmd+W 关标签、Ctrl/Cmd+L 聚焦地址栏。
 
 ## 消息桥协议 v1（JS ↔ Rust）
 
-后续 daemon / Agent 复用同一协议形态：**命令上行、状态快照下行**。
+命令类型定义在 `jm-contracts::BridgeCommand`，daemon / Agent 复用同一协议形态：**命令上行、状态快照下行**。
 
 JS → Rust：`base://` 页面以 console 通道发送 JSON 命令，
 Rust 在 DisplayHandler 中接收：
@@ -85,7 +118,7 @@ cargo run --manifest-path /tmp/cef-rs/Cargo.toml -p export-cef-dir -- \
 ```sh
 export CEF_PATH="$HOME/.local/share/cef"
 export DYLD_FALLBACK_LIBRARY_PATH="$CEF_PATH:$CEF_PATH/Chromium Embedded Framework.framework/Libraries"
-cargo build
+cargo build -p jm-shell
 cargo run --manifest-path /tmp/cef-rs/Cargo.toml --bin bundle-cef-app -- \
   base-shell -o target/bundle
 open target/bundle/base-shell.app
@@ -96,7 +129,7 @@ open target/bundle/base-shell.app
 ```pwsh
 $env:CEF_PATH = "$env:USERPROFILE/.local/share/cef"
 $env:PATH = "$env:PATH;$env:CEF_PATH"
-cargo build
+cargo build -p jm-shell
 cargo run --manifest-path C:\tmp\cef-rs\Cargo.toml --bin bundle-cef-app -- `
   base-shell -o target/bundle
 .\target\bundle\base-shell.exe
@@ -110,7 +143,7 @@ cargo run --manifest-path C:\tmp\cef-rs\Cargo.toml --bin bundle-cef-app -- `
 ```sh
 export CEF_PATH="$HOME/.local/share/cef"
 export LD_LIBRARY_PATH="$CEF_PATH"
-cargo build
+cargo build -p jm-shell
 cargo run --manifest-path /tmp/cef-rs/Cargo.toml --bin bundle-cef-app -- \
   base-shell -o target/bundle
 ./target/bundle/base-shell
@@ -125,5 +158,5 @@ CI（`.github/workflows/ci.yml`）在 macOS ARM64 / Windows x64 / Linux x64
 
 ## 许可
 
-MIT OR Apache-2.0。`src/mac.rs` 适配自 cef-rs 的 cefsimple 示例
+MIT OR Apache-2.0。`crates/jm-shell/src/mac.rs` 适配自 cef-rs 的 cefsimple 示例
 （MIT OR Apache-2.0）；CEF/Chromium 本体遵循其各自许可。

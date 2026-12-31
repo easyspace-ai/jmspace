@@ -60,8 +60,8 @@ jobs:
           CEF_PATH: ${{ matrix.cef_dir }}
         run: |
           export CEF_PATH="$HOME/.local/share/cef"
-          cargo build --release
-          cargo test --release
+          cargo build --workspace --release
+          cargo test --workspace --release
 
       - name: Bundle (macOS .app / Windows dir / Linux dir)
         shell: bash
@@ -79,6 +79,6 @@ jobs:
       - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:
-          name: base-shell-${{ matrix.os }}
+          name: jmspace-${{ matrix.os }}
           path: target/bundle
           if-no-files-found: warn
