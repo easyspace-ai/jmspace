@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>启动器</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg, #f8fafd 0%, #e8eef7 100%);
+    color: #202124; min-height: 100vh; padding: 64px 48px;
+  }
+  h1 { font-size: 28px; font-weight: 600; margin-bottom: 8px; }
+  p.sub { color: #5f6368; margin-bottom: 40px; font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; max-width: 900px; }
+  .card {
+    background: #fff; border-radius: 16px; padding: 28px 20px; cursor: pointer;
+    box-shadow: 0 1px 3px rgba(60,64,67,.15); transition: box-shadow .15s, transform .15s;
+  }
+  .card:hover { box-shadow: 0 4px 16px rgba(60,64,67,.22); transform: translateY(-2px); }
+  .icon {
+    width: 52px; height: 52px; border-radius: 14px; margin-bottom: 16px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 26px; color: #fff;
+  }
+  .name { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
+  .desc { font-size: 13px; color: #5f6368; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <h1>应用启动器</h1>
+  <p class="sub">本地应用底座 · 内置 APP（占位，S3 接入 daemon 后为真实应用）</p>
+  <div class="grid" id="grid"></div>
+<script>
+  var apps = [
+    { id:'notes',  name:'笔记',     desc:'Notion 类笔记，数据存底座',   icon:'&#128221;', color:'#f9ab00' },
+    { id:'table',  name:'多维表格', desc:'飞书多维表格类数据工具',      icon:'&#128202;', color:'#1a73e8' },
+    { id:'todo',   name:'待办',     desc:'任务清单与提醒',              icon:'&#9989;',   color:'#188038' }
+  ];
+  function send(cmd) { console.log("__BASE_CMD__" + JSON.stringify(cmd)); }
+  var grid = document.getElementById('grid');
+  apps.forEach(function(app){
+    var el = document.createElement('div');
+    el.className = 'card';
+    el.innerHTML = '<div class="icon" style="background:' + app.color + '">' + app.icon + '</div>' +
+                   '<div class="name">' + app.name + '</div><div class="desc">' + app.desc + '</div>';
+    el.onclick = function(){ send({type:'open_app', app: app.id}); };
+    grid.appendChild(el);
+  });
+</script>
+</body>
+</html>

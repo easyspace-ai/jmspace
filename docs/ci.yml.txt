@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14        # Apple Silicon (ARM64)
+            cef_dir: $HOME/.local/share/cef
+          - os: windows-latest  # Windows x64
+            cef_dir: $HOME/.local/share/cef
+          - os: ubuntu-latest   # Linux x64 (dev verification)
+            cef_dir: $HOME/.local/share/cef
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo + CEF
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.local/share/cef
+            target
+          key: ${{ matrix.os }}-cef158-${{ hashFiles('Cargo.lock') }}
+
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libx11-dev libnss3 libasound2t64 xvfb
+
+      # cef-rs ships an export-cef-dir tool that downloads the matching
+      # CEF binary distribution. We fetch it from the cef-rs repo pinned
+      # to the same release line as the `cef` crate in Cargo.toml.
+      - name: Download CEF binaries
+        shell: bash
+        run: |
+          if [ ! -d "$HOME/.local/share/cef" ]; then
+            git clone --depth 1 --branch 158.1.1+158.0.7 \
+              https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs || \
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs
+            cargo run --manifest-path /tmp/cef-rs/Cargo.toml \
+              -p export-cef-dir -- --force "$HOME/.local/share/cef"
+          fi
+
+      - name: Build
+        shell: bash
+        env:
+          CEF_PATH: ${{ matrix.cef_dir }}
+        run: |
+          export CEF_PATH="$HOME/.local/share/cef"
+          cargo build --release
+          cargo test --release
+
+      - name: Bundle (macOS .app / Windows dir / Linux dir)
+        shell: bash
+        run: |
+          export CEF_PATH="$HOME/.local/share/cef"
+          if [ ! -d /tmp/cef-rs ]; then
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs
+          fi
+          cargo run --release --manifest-path /tmp/cef-rs/Cargo.toml \
+            --bin bundle-cef-app -- base-shell -o target/bundle --release || \
+          cargo run --release --manifest-path /tmp/cef-rs/Cargo.toml \
+            --bin bundle-cef-app -- base-shell -o target/bundle
+          ls -la target/bundle
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-shell-${{ matrix.os }}
+          path: target/bundle
+          if-no-files-found: warn

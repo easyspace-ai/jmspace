@@ -1,0 +1,49 @@
+# S0+S1 验证记录（2026-12-31，Linux VM + Xvfb）
+
+## 已验证（实际运行 + 截图 + CDP 断言）
+
+- `cargo build` 通过，零警告；`cargo test` 1/1（地址栏输入解析）。
+- CEF 158.0.7（cef crate 158.1.1）经 export-cef-dir 下载，
+  bundle-cef-app 打包后在 Xvfb 下真实启动，窗口 1280x800。
+- 双视图布局：chrome 1280x88、内容区 1280x712、侧边栏展开 340x712
+  （CDP 读 innerWidth/innerHeight 断言）。
+- 启动器页渲染（笔记/多维表格/待办卡片）：`screenshots/01-launcher.png`
+- 地址栏导航到 example.com（到达站点；VM 网络 SSL 拦截导致
+  Privacy error 页，属环境问题）：`screenshots/02-example-tab.png`
+- 新建第二标签、标签标题跟随页面 title：`screenshots/03-two-tabs.png`
+- 启动器卡片打开 APP 占位页 `base://app/notes`：
+  `screenshots/04-app-placeholder.png`
+- Agent 侧边栏开关：`screenshots/05-sidebar.png`
+- 后退回启动器：`screenshots/06-back.png`
+- 点击标签切换、点击关闭按钮关标签：`screenshots/07-after-close.png`
+- CDP：`--remote-debugging-port=9222` 后 `scripts/cdp_probe.py`
+  列出全部 page targets 并 Runtime.evaluate 提取标题/H1 成功。
+- 交互驱动脚本：`scripts/verify_ui.py`（经桥命令驱动全流程，断言通过）。
+
+## 踩坑记录
+
+- CEF BoxLayout 必须给子视图非零 preferred_size 且
+  cross_axis_alignment=STRETCH，否则内容区尺寸为 0。
+- 持 shell 锁调用 add_child_view 会死锁（CEF 同步回调抢同一把锁）；
+  所有 CEF 调用必须在锁外。
+- CEF MessageRouter 进程消息在 Alloy BrowserView 形态下未送达 Client
+  （根因未查明），桥传输层改用 console 通道 + 角色/URL 鉴权。
+- root 运行需 `--no-sandbox`（已支持该开关透传）。
+
+## 未验证（需实机 / CI）
+
+- macOS 实机：窗口行为、中文输入法、签名/公证、helper bundle。
+- Windows 实机：sandbox bootstrap 启动、窗口行为、中文输入法。
+- 窗口 resize 跟随：布局为 CEF BoxLayout + bounds_changed 钩子，
+  本机无 xdotool、CDP Browser.setWindowBounds 对 Alloy 窗口不可用，
+  未实际拖拽验证。
+- 真实网站完整加载（VM SSL 拦截）、视频/H.264、Chrome 扩展加载。
+- 快捷键 Ctrl/Cmd+T/W/L 已实现，未实际按键验证。
+
+## 用户实机检查清单（Mac）
+
+1. 按 README macOS 步骤构建并 `open target/bundle/base-shell.app`。
+2. 启动器卡片点击、地址栏输入中文搜索词与网址、中文输入法组词。
+3. 新建/切换/关闭标签，侧边栏开关，拖拽窗口 resize。
+4. 打开真实网站（如 bilibili / 知乎）看加载与滚动。
+5. Cmd+Q 退出是否干净、Dock 图标点击是否恢复窗口。
