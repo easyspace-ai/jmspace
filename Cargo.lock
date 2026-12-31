@@ -874,7 +874,9 @@ name = "jm-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "jm-contracts",
+ "jm-headless",
  "rquickjs",
  "rusqlite",
  "serde",
@@ -890,6 +892,7 @@ dependencies = [
  "jm-contracts",
  "serde",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

@@ -10,6 +10,10 @@
 // admin use), or omit it inside a daemon-hosted app page where the
 // daemon injects window.__JM_APP__.token automatically.
 //   await base.kv.set("settings", { theme: "dark" });
+//   await base.tasks.create({ name: "hourly-stats", kind: "function",
+//     schedule: { interval_secs: 3600 }, params: { function: "stats" } });
+// Tasks: scheduled function/crawl jobs (manifest permission
+// "tasks"); cron is 5-field UTC, or use interval_secs.
 //   const settings = await base.kv.get("settings");
 //   const reply = await base.ai.chat([{ role: "user", content: "你好" }]);
 // AI: the model + API key live in the daemon config, never in the
@@ -121,6 +125,34 @@ export function createClient({ baseUrl = "http://127.0.0.1:8787", project, token
         throw new Error((data && data.error) || `jm-daemon fn ${res.status}: ${text}`);
       }
       return data;
+    },
+    /**
+     * Scheduled jobs (task engine). Kinds: "function" invokes a
+     * base.schedule(name, handler) handler from functions/*.js;
+     * "crawl" fetches params.url via the headless layer into a
+     * collection. Schedule: { cron: "0 9 * * 1-5" } (UTC) or
+     * { interval_secs: 3600 }. Missed runs are skipped, not replayed.
+     */
+    tasks: {
+      async create(job) {
+        return request(`/jobs`, { method: "POST", body: JSON.stringify(job) });
+      },
+      async list() {
+        return (await request(`/jobs`)).jobs;
+      },
+      async get(id) {
+        return request(`/jobs/${encodeURIComponent(id)}`);
+      },
+      async delete(id) {
+        return (await request(`/jobs/${encodeURIComponent(id)}`, { method: "DELETE" })) === null;
+      },
+      /** Run now; resolves with the finished run record. */
+      async run(id) {
+        return request(`/jobs/${encodeURIComponent(id)}/run`, { method: "POST" });
+      },
+      async runs(id, limit = 20) {
+        return (await request(`/jobs/${encodeURIComponent(id)}/runs?limit=${limit}`)).runs;
+      },
     },
     files: {
       async upload(name, dataUrl) {

@@ -10,9 +10,9 @@ jmspace/
     jm-contracts/  # 协议与共享类型：manifest、桥命令、Daemon API（无业务逻辑）
     jm-daemon/     # BaaS 后端，独立二进制，可脱离浏览器部署到服务器
     jm-shell/      # CEF 浏览器外壳（纯 Rust 宿主 + Chromium 视图）
-    jm-headless/   # 无头执行层（Obscura 封装，当前为接口占位）
+    jm-headless/   # 无头执行层（HTTP 抓取/提取引擎，Obscura 接入点）
   packages/sdk/    # JS SDK，APP 开发者面对的契约
-  apps/            # 内置 APP（notes / bitable / todo，占位）
+  apps/            # 内置 APP（notes / bitable / todo）
   docs/ scripts/   # 验证记录与 CDP 脚本
 ```
 
@@ -22,14 +22,42 @@ jmspace/
 Daemon、只跑 Daemon 二进制在服务器（普通浏览器访问 APP）、
 本地外壳连远程 Daemon。
 
-当前阶段：**S0+S1 基础浏览器 + Daemon 通用能力（KV / collections
-文档 / files / 静态 APP 托管）+ 第一个真 APP「多维表格」+
-底座一体化（外壳自动拉起/守护 Daemon、APP 注册表、能力令牌
-鉴权与权限复检）+ Agent 侧边栏经 CDP 操作标签页 + AI 网关
-（bitable AI 功能接回、侧边栏自然语言指令）+ JS 自定义
-路由/函数（QuickJS 沙箱）**。后续切片：S4 无头任务引擎。
+当前能力：基础浏览器 + Daemon 通用能力（KV / collections 文档 /
+files / 静态 APP 托管）+ 内置 APP（笔记 / 多维表格 / 待办）+
+底座一体化（外壳自动拉起/守护 Daemon、APP 注册表、能力令牌鉴权
+与权限复检、每 APP 独立 origin、安装/审批/卸载）+ Agent 侧边栏
+经 CDP 操作标签页 + AI 网关（侧边栏自然语言指令、AI 实时创建
+APP）+ JS 自定义路由/函数（QuickJS 沙箱）+ 任务引擎
+（cron/间隔定时函数与爬虫任务）+ 三平台打包。
 
-## 一体化运行（一条命令）
+## 安装运行（最终用户）
+
+从 CI artifact 或本地打包产物拿到对应平台的包，解压即用，
+不需要 Rust/bun：
+
+| 平台 | 包 | 运行 |
+|---|---|---|
+| macOS (Apple Silicon) | `jmspace-<版本>-macos-arm64.dmg` / `jmspace.app` | 拖进「应用程序」双击打开 |
+| Windows x64 | `jmspace-<版本>-windows-x64.zip` | 解压后运行 `base-shell.exe` |
+| Linux x64 | `jmspace-<版本>-linux-x86_64.tar.gz` | 解压后运行 `./jmspace.sh` |
+
+包内含外壳、jm-daemon、内置 APP（笔记/多维表格/待办）与 CEF
+运行时。打开后启动器三张卡片即可用；数据存在每用户数据目录
+（macOS `~/Library/Application Support/jmspace`、Windows
+`%APPDATA%\jmspace`、Linux `~/.local/share/jmspace`），不在
+安装目录里，升级/重装不丢数据，备份拷走整个数据目录即可。
+
+首次使用 AI 功能：在启动器底部「设置」里填接口地址、模型名、
+API 密钥保存即可（本地 Ollama 填 `http://127.0.0.1:11434/v1` +
+模型名、密钥留空）。密钥只存数据目录 `ai.json`（0600），不进
+任何 APP 页面。
+
+未签名说明：当前包未做代码签名/公证。macOS 首次打开可能被
+Gatekeeper 拦，右键点 app 选「打开」，或
+`xattr -dr com.apple.quarantine jmspace.app`；Windows SmartScreen
+会提示未知发布者，选「仍要运行」。签名/公证/自动更新尚未做。
+
+## 开发者一体化运行
 
 ```sh
 cargo build --workspace
@@ -43,12 +71,32 @@ cd apps/bitable && bun install && bun run build && cd ../..
 
 相关环境变量：`JM_DAEMON_URL`（指向远程 daemon 时不拉起本地）、
 `JM_DAEMON_BIN`（jm-daemon 二进制路径）、`JM_APPS_DIR`、
-`JM_DATA_DIR`。daemon 找不到/启动失败时启动器页会显示明确状态。
+`JM_DATA_DIR`（不设则用上面的每用户数据目录；开发时想隔离可
+设 `JM_DATA_DIR=./jm-data`）。daemon 找不到/启动失败时启动器
+页顶部会显示明确错误与排查指引，不会白屏；设置区同时显示
+版本、数据目录与内置 APP 目录位置。
+
+## 打包
+
+```sh
+bash scripts/package.sh          # Linux: dist-package/*.tar.gz
+bash scripts/package-macos.sh    # macOS: dist-package/jmspace.app
+bash scripts/package-macos.sh --dmg
+pwsh scripts/package-windows.ps1 # Windows: dist-package/*.zip
+```
+
+脚本自动 release 构建、bun 构建 bitable 前端（缺 dist 明确
+报错）、组装 shell+daemon+内置 APP+CEF 运行时。`SKIP_BUILD=1`
+复用已有 `target/release`，`SKIP_BITABLE_BUILD=1` 复用已有
+dist（仍校验存在）。CI（`.github/workflows/ci.yml`，副本在
+`docs/ci.yml.txt` 需手动放进 workflow 目录才生效）在三平台
+构建+测试+打包并上传 artifact。
 
 ## jm-daemon（独立部署）
 
 ```sh
-cargo run -p jm-daemon -- --addr 127.0.0.1:8787 --data-dir ./jm-data --apps-dir apps
+cargo run -p jm-daemon -- --addr 127.0.0.1:8787 --apps-dir apps
+# 数据目录默认每用户目录（见上），--data-dir / JM_DATA_DIR 可覆盖；
 # 或环境变量 JM_DAEMON_ADDR / JM_DATA_DIR / JM_APPS_DIR
 curl http://127.0.0.1:8787/health
 curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
@@ -76,7 +124,9 @@ curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
 
 ### AI 网关
 
-模型配置只存在 daemon，密钥永不下发到页面。两种配法（环境变量优先，
+模型配置只存在 daemon，密钥永不下发到页面。最简单的配法是
+启动器底部「设置」表单（经外壳写 `<data-dir>/ai.json`，0600，
+保存即生效，密钥不回显）。也可以手动配（环境变量优先，
 改文件即生效、无需重启 daemon）：
 
 ```sh
@@ -90,6 +140,8 @@ JM_AI_BASE_URL=https://api.deepseek.com/v1 JM_AI_MODEL=deepseek-chat JM_AI_API_K
 ```
 
 - `GET /api/ai/status`：是否配置、模型名、来源 origin（不含密钥）。
+- `GET/POST /api/ai/config`（主令牌专属）：设置表单读写
+  base_url/model（密钥只写不读，空密钥保留旧值）。
 - `POST /api/ai/chat`：`{messages, temperature?, max_tokens?}` →
   `{content, model}`，非流式；模型由 daemon 配置决定，调用方不能换。
   未配置返回 503 并说明配法，上游超时 504、上游错误 502。
@@ -133,6 +185,58 @@ base.route("POST", "/inbound/:baseId", (req) => {
 函数抛错返回 500 带错误信息，不影响 daemon。前端调用走 SDK
 `base.fn("/stats")` / `base.fn(path, {method, body, headers})`。
 示例见 `apps/bitable/functions/stats.js`（统计 + 入站 webhook）。
+
+### 任务引擎（定时 / 爬虫任务）
+
+daemon 内置任务引擎，任务与运行记录存 `<data-dir>/system.db`。
+两种任务：`function` 定时调用 APP 的 `base.schedule(name, handler)`
+处理函数（与自定义路由同一 QuickJS 沙箱、同一权限复检）；
+`crawl` 用无头层（`crates/jm-headless` 的 HTTP 引擎：抓取 +
+提取标题/文本/链接/表格，**不跑 JS**）抓 URL 并写入指定
+collection。调度支持标准 5 段 cron（UTC）与 `interval_secs`
+间隔秒数。**错过运行直接跳过、不补跑**：daemon 停机或单次
+运行超时跨过触发点时，下次运行从当前时间重新计算，不会出现
+补跑风暴；崩溃时遗留的 running 记录重启后标记 failed。
+
+声明方式二选一（可混用）：
+
+```jsonc
+// apps/<id>/manifest.json（需 `tasks` 权限；daemon 幂等同步，
+// 改声明即增删改任务，撤掉 tasks 权限即删除同步任务）
+"schedules": [
+  { "name": "stats-snapshot", "kind": "function",
+    "interval_secs": 3600, "params": { "function": "statsSnapshot" } }
+]
+```
+
+```sh
+# 或 REST API 创建（APP 令牌需 `tasks` 权限且只能管自己 project）
+curl -X POST localhost:8787/api/projects/bitable/jobs \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"抓取示例","kind":"crawl","schedule":{"cron":"0 9 * * 1-5"},
+       "params":{"url":"https://example.com/","collection":"crawl_results"}}'
+curl localhost:8787/api/projects/bitable/jobs -H "Authorization: Bearer $TOKEN"
+curl -X POST localhost:8787/api/projects/bitable/jobs/<id>/run -H "Authorization: Bearer $TOKEN"
+curl localhost:8787/api/projects/bitable/jobs/<id>/runs -H "Authorization: Bearer $TOKEN"
+```
+
+前端走 SDK `base.tasks.create/list/get/delete/run/runs`。
+`base.log` 输出进运行记录的 `log`，返回值进 `result` 摘要。
+
+crawl 的 SSRF 防护：目标 host 必须在白名单内——APP 任务用
+manifest `fetch_hosts`（任务级 `allowed_hosts` 只能收窄）；
+主令牌在非 APP project 建的任务用任务声明的 `allowed_hosts`。
+解析出的每个地址都检查，私网/环回/链路本地默认拒绝，显式
+`allow_private: true` 且 host 已在白名单才放行本地目标；
+重定向逐跳复检（最多 5 跳）。残留风险：DNS 检查与连接之间
+的 rebinding TOCTOU（HTTP 客户端暂不支持按已验证 IP 连接）。
+
+无头引擎选型：本刀先落 HTTP 引擎。Obscura（Rust 无头浏览器，
+V8+CDP，Apache-2.0）形态对，但 git-only 依赖 + V8 源码构建
+成本高、项目年轻，暂不链接；接入点是 `jm-headless` 的
+`HeadlessEngine` trait（新增 `ObscuraEngine`，任务参数加
+`"engine": "obscura"` 即可，daemon 任务引擎不变）。触发条件：
+出现必须跑 JS 才能抓的目标站，或定时 Agent 浏览成为产品面。
 
 
 ## 架构
@@ -203,6 +307,49 @@ CDP（`execute_dev_tools_method` + observer，不开监听端口）操作当前
 「存入多维表格」由宿主执行：侧边栏只传提取数据，宿主读本地
 data-dir 的主令牌（远程 daemon 用 `JM_MASTER_TOKEN`），把提取行
 建成 bitable base 文档写入 daemon collections。令牌不进入任何页面。
+
+### AI 实时创建 APP
+
+侧边栏说「帮我做一个 CRM」（或用「AI 创建 APP」输入框），AI 经
+daemon 网关生成 APP 包：manifest + 单文件静态前端，数据走注入
+令牌的 collections API。流程是**预览 → 确认 → 保存**：草稿先在
+新标签沙箱预览（限制性 CSP、令牌只限自己 project，预览录入的
+数据就是正式数据），点「保存到启动器」才落盘到用户 APP 区
+`<data-dir>/apps/<id>/`（与内置 `apps/` 区分，注册表同时扫描，
+启动器卡片带「AI 生成」徽标）；未确认不保存，可放弃草稿。
+打开已保存的 AI APP 说「改一下，加上搜索」，生成修订版预览，
+确认保存时旧版自动备份到 `<data-dir>/app-backups/`，侧边栏可
+一键回滚上一版；数据在项目库里，改版/回滚都不动数据。
+
+安全边界：生成/安装/回滚接口只认主令牌（外壳驱动，页面调
+不了）；AI 应用只能声明前端权限（`data.kv`/`data.collections`/
+`files`/`ai.chat`，永不能声明 `functions`/`tasks`）；生成代码
+静态检查拒绝外链资源、eval、localStorage 等，安装时复检；
+AI 应用以限制性 CSP 托管（`connect-src 'self'`），并开在自己
+的 origin 上，读不到其他 APP 的令牌。侧边栏确认保存即记为
+权限批准（见下）。
+
+### 安装 / 权限审批 / 卸载（用户 APP）
+
+启动器顶部「安装 APP」输入本地目录或 `.zip` 包路径即可导入
+（包内需 `manifest.json` + `dist/index.html` 或根目录
+`index.html`；zip 支持根目录或唯一顶层文件夹两种形状，解压有
+zip-slip/大小/文件数防护）。导入落到用户 APP 区
+`<data-dir>/apps/<id>/`，但**默认未批准**：启动器卡片带
+「待批准权限」，点开弹窗列出 manifest 声明的权限（及
+`fetch_hosts`），批准后才启用。审批状态存 daemon 系统库
+`<data-dir>/system.db` 的 `app_approvals` 表；令牌按已批准
+权限集派生，数据/AI/函数/任务每次复检都以已批准集为准。
+改版（重装新包）新增权限时旧批准保留、新权限保持拒绝（403）
+并显示「有新权限待批准」，重新批准后令牌轮换、新权限生效。
+内置 APP 随底座发布、默认已批准，不可卸载，也不能被导入包
+同 id 顶替。用户/AI APP 卡片可卸载：保留数据（只删包与批准
+记录，重装后数据还在、需重新批准）或删除数据（项目库+文件+
+任务一并删）。接口（主令牌专属）：`POST /api/apps/import`
+`{path}`、`POST /api/apps/{id}/approve`、`POST
+/api/apps/{id}/uninstall` `{delete_data}`；注册表
+`GET /api/apps` 每项带 `entry_url`（独立 origin）、
+`approved_permissions`/`pending_permissions`/`approval_state`。
 
 ## CDP（Agent 操作入口）
 

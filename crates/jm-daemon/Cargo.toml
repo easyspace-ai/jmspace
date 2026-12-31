@@ -5,10 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "jmspace BaaS daemon: standalone-deployable backend (data API, JS functions, tasks)"
 
-# Dependency discipline: the daemon depends only on jm-contracts,
-# never on jm-shell, so it can run alone on a server.
+# Dependency discipline: the daemon depends on jm-contracts and
+# jm-headless (task execution), never on jm-shell, so it can run
+# alone on a server.
 [dependencies]
 jm-contracts = { path = "../jm-contracts" }
+jm-headless = { path = "../jm-headless" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -21,3 +23,6 @@ ureq = { version = "3", features = ["json"] }
 # JS custom routes/functions sandbox (QuickJS). No loader/fs/net
 # features: function code only sees the injected `base` capability API.
 rquickjs = "0.11"
+# Zip app-package import (deflate entries). Already in the lockfile
+# as a transitive dep; the zip container parsing is our own.
+flate2 = "1"

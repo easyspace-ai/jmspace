@@ -135,3 +135,145 @@
 - 未验证：真实模型效果与延迟、流式输出（本刀非流式）、
   Mac/Windows 实机、AI 调用配额/计费统计、多步工具链
   （如提取后自动存入仍需手动点保存）。
+
+## 第五刀：任务引擎 + 无头执行层验证（2026-12-31）
+
+- 任务模型：jobs/runs 存 `<data-dir>/system.db`；API
+  `POST/GET/DELETE /api/projects/{p}/jobs`、`GET .../jobs/{id}`、
+  `POST .../jobs/{id}/run`、`GET .../jobs/{id}/runs`，新权限
+  `tasks`（data_auth 复检：无权限 403、跨 project 403、无令牌
+  401 均 curl 实测）。SDK `base.tasks.*` node 实测通过。
+- 调度：5 段 cron（UTC，含 `*/n`、范围、列表、dom/dow OR 规则、
+  周日 0/7、闰年 2-29，单元测试覆盖）+ `interval_secs`。
+  错过运行跳过不补跑；interval=2s 任务自动跑 ≥2 次、daemon
+  停机 3s 后重启恢复且无补跑风暴（runs 增量断言）均实测。
+- function 任务：manifest `schedules` 声明 + `base.schedule`
+  注册（bitable `stats-snapshot` 每小时快照统计到 KV
+  `stats:latest`）；manifest 同步幂等（启动即同步、5s 周期
+  同步，撤声明/撤 `tasks` 权限删任务）；手动 run 成功、
+  `base.log` 进 run log、返回值进 result、KV 回读 records=2。
+- crawl 任务：jm-headless HTTP 引擎（不跑 JS）抓本地测试页，
+  标题/链接/表格提取入库 collection 并回读（rows 含表头 3 行）；
+  SSRF：私网未显式 `allow_private` 拒绝、host 不在白名单拒绝，
+  均实测 failed + 明确 error。重定向逐跳复检（代码路径，
+  未单独实测重定向链）。
+- Obscura 本刀未接：git-only 依赖 + V8 源码构建成本、项目年轻；
+  接入点为 `HeadlessEngine` trait 新增 `ObscuraEngine`
+  （任务参数 `"engine": "obscura"`），触发条件见 README
+  任务引擎节与 jm-headless crate 文档。
+- `cargo build --workspace` 零警告；`cargo test --workspace`
+  24 passed（contracts 5 + daemon 11 + headless 4 + shell 4）。
+- 未验证：JS 渲染页抓取（HTTP 引擎已知限制）、cron 本地时区
+  （当前 UTC）、任务 UI（本刀只有 API+日志）、Mac/Windows 实机、
+  DNS rebinding TOCTOU（残留风险已写明）。
+
+## 笔记与待办真 APP（2026-12-31）
+
+- 零构建静态 APP：manifest 新增 `"static": true`（contracts
+  `AppManifest.static_app`），daemon 对 static APP 直接托管
+  `apps/<id>/` 目录（无 dist），注册表 `built` 同规则判定；
+  `manifest.json` 与 `functions/` 永不对外托管。notes/todo
+  均为单文件 `index.html` 原生 JS，权限仅 `data.collections`，
+  令牌经 `window.__JM_APP__` 注入，数据走 collections 文档。
+- notes：列表/新建/删除/搜索/置顶、Markdown 编辑+预览、
+  600ms 防抖自动保存；todo：增删改、勾选、优先级、截止日期、
+  状态筛选、统计与清除已完成。
+- 验证：daemon 独立启动，注册表三 APP 均 `built:true`；
+  headless Chromium CDP 真操作 13 项断言全过（新建笔记自动
+  保存、预览渲染、置顶、搜索、刷新持久化；待办添加/排序/
+  统计/勾选/逾期筛选/编辑/刷新持久化）。截图
+  `docs/screenshots/18-notes-app.png`、`19-todo-app.png` 已读图。
+- `cargo test --workspace` 25 passed（新增 static manifest 解析）。
+- 未验证：Mac/Windows 实机手感、中文输入法。
+
+## AI 实时创建 APP（2026-12-31，mock 模型）
+
+- daemon 新增 `appgen.rs`：主令牌专属 generate/install/discard/
+  rollback 接口；草稿存 `<data-dir>/app-drafts/` 不进注册表，
+  预览 `/apps-preview/<draft>/` 带限制性 CSP + 本 project 能力
+  令牌（预览录入即正式数据）；确认后安装到用户 APP 区
+  `<data-dir>/apps/`，注册表合并扫描内置+用户（内置同 id 优先，
+  安装拒绝冲突）；改版先备份旧版到 `<data-dir>/app-backups/`，
+  回滚为版本互换，数据在项目库不受影响。
+- 安全校验：app id 格式、权限白名单（AI 应用只能声明
+  data.kv/data.collections/files/ai.chat）、HTML 静态检查（外链
+  资源/http(s) 地址/eval/Function/document.write/localStorage/
+  cookie/XHR/WebSocket/sendBeacon/import/CSS url() 全拒，必须用
+  `__JM_APP__` + collections API），安装时复检草稿。
+- 侧边栏：指令「帮我做一个 CRM」确定性识别创建意图，打开 AI
+  APP 时「改一下…」识别修订意图；另有「AI 创建 APP」输入框与
+  草稿保存/放弃、回滚按钮。启动器 AI 卡片带徽标。
+- 验证（xvfb 真外壳 + `scripts/mock_llm.py` CRM 生成器 +
+  `scripts/verify_appgen.py` 全断言通过）：无令牌 generate 401、
+  APP 令牌 403；草稿预览录入客户张三、确认前注册表无 crm；
+  保存后注册表 source=ai、启动器卡片、预览数据带入正式 APP；
+  kill 并重启 daemon 后 APP 与客户数据仍在；notes 令牌跨
+  project 读 crm 数据 403；「改一下，加上搜索和备注」生成
+  v0.1.1（搜索+备注列）保存后张三保留；回滚 v0.1.0 数据保留。
+  截图 `20-ai-app-preview.png`、`21-ai-app-installed.png`、
+  `22-ai-app-revised.png` 已读图。
+- 未验证：真实模型生成质量（mock 只证明链路与校验；Mac 配
+  ai.json 后验）、Mac/Windows 实机。残留风险：APP 同源令牌
+  互读——下一刀已修（见下）。
+
+## APP 安装/权限审批 + 每 APP 独立 origin（2026-12-31，Linux VM + Xvfb）
+
+- origin 方案实测：系统 DNS 把 `*.localhost` 解析成代理 fake-IP，
+  但 CEF/Chromium 自行把 `*.localhost` 解析到 loopback（真外壳
+  打开 `http://bitable.localhost:8788/` 成功），故采用
+  `<app_id>.localhost:<port>`，不需要每 APP 独立端口/自定义
+  scheme。daemon 按 Host 路由：APP origin 下非 API 路径服务该
+  APP（根路径=index，兼容旧 `/apps/<id>/` 资源前缀），API/健康
+  检查照常；apex `/apps/<id>/` 与 `/apps-preview/<draft>/` 只
+  302 跳转到各自 origin，不再在共享源注入令牌。注册表
+  `entry_url`、草稿 `preview_url` 均为独立 origin 绝对 URL；
+  启动器/侧边栏打开 APP 用新 origin；「改一下」修订意图按
+  origin host 的 app 标签识别。bitable vite base 改相对路径
+  并重建（tsc 干净）。
+- 审批模型：`app_approvals` 表进 system.db。内置 APP 默认
+  已批准；用户/AI APP 令牌按已批准权限集派生，数据/AI/函数/
+  任务复检全走有效（已批准∩声明）权限集。AI 草稿确认保存记
+  批准；导入（目录/zip，zip-slip/64MB/2000 文件防护，manifest
+  权限白名单校验、拒内置同 id）默认未批准，启动器弹窗列权限
+  批准；改版新增权限未批准前 403、批准后令牌轮换 200；卸载
+  保留/删除数据二选一，保留时重装数据还在、需重新批准；内置
+  不可卸载。接口主令牌专属（无令牌 401）。
+- 验证（xvfb 真外壳 + `scripts/verify_install_origin.py` 全断言
+  通过）：注册表三内置 APP entry_url 为各自 origin 且已批准；
+  apex 302 到 `notes.localhost`；笔记与多维表格
+  `location.origin` 不同，笔记页 fetch 多维表格 origin 读令牌
+  被同源策略挡（BLOCKED）；启动器导入测试 APP zip → 待批准
+  卡片 → 审批弹窗列权限（截图 `23-app-approval.png` 已读图）
+  → 批准 → 打开在 `testapp.localhost` origin 写/读数据成功、
+  未声明 kv 403（截图 `24-testapp-origin.png` 已读图）；v2
+  新增 `data.kv` → partial、kv 仍 403 → 重新批准 → kv 200；
+  卸载保留数据 → 重装批准 → 数据还在。目录导入、无令牌导入
+  401、内置卸载 403、todo origin 标题另以 curl 验。
+  `scripts/verify_appgen.py` 回归全过（草稿/正式 APP 均在独立
+  origin，确认保存后 approval_state=approved）。
+  `cargo build/test --workspace` 零警告全过（30 tests）。
+- 未验证：Mac/Windows 实机上 `*.localhost` 解析与启动器手感
+  （Chromium 行为一致性预期成立，但未实测）；服务器域名部署
+  需通配 DNS（未实测）。旧版已装 AI APP 无批准记录，升级后
+  会显示待批准，点一次批准即可（数据不受影响）。
+
+## 打包与首次运行验证（2026-12-31，Linux VM + Xvfb）
+
+- `scripts/package.sh` 实跑：release 构建 + bun 构建 bitable +
+  组装 `dist-package/jmspace-0.1.0-linux-x86_64/`（shell/helper/
+  jm-daemon + apps/{notes,bitable(dist+functions),todo} + CEF
+  运行时，strip 后 378M，tar.gz 160M）。
+- 解压 tar.gz 到干净目录、干净 HOME（env -i）启动 `./jmspace.sh`：
+  daemon 自动拉起（apps-dir=包内 apps，data-dir=
+  `$HOME/.local/share/jmspace` 自动创建，CEF 缓存同目录
+  cef-cache），启动器三 APP 可开（各自 origin 渲染）。
+- 笔记新建自动保存；启动器「设置」填 mock AI 配置保存 →
+  ai.json 0600、显示已配置、密钥不出现在页面；侧边栏自然
+  指令经网关提取测试页表格成功。截图
+  `screenshots/25-launcher-settings.png` 已读图。
+- 杀外壳（daemon 随之停止）同 HOME 重启：笔记与 AI 配置仍在。
+  脚本：`scripts/verify_package.py` phase1/phase2 全过。
+- `cargo build/test --workspace --release` 零警告、30 tests。
+- 未验证：Mac .app/DMG 与 Windows zip 仅脚本就绪（CI 三平台
+  打包出 artifact，workflow 需手动放置才生效），签名/公证/
+  自动更新未做；Mac/Windows 实机首次运行手感未验。

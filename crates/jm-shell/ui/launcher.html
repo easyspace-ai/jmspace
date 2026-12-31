@@ -13,11 +13,30 @@
   h1 { font-size: 28px; font-weight: 600; margin-bottom: 8px; }
   p.sub { color: #5f6368; margin-bottom: 24px; font-size: 14px; }
   .daemon {
-    max-width: 900px; border-radius: 12px; padding: 14px 18px; margin-bottom: 28px;
+    max-width: 900px; border-radius: 12px; padding: 14px 18px; margin-bottom: 16px;
     font-size: 13px; line-height: 1.6; display: none;
   }
   .daemon.ok { display: block; background: #e6f4ea; color: #137333; }
   .daemon.failed { display: block; background: #fce8e6; color: #a50e0e; }
+  .message {
+    max-width: 900px; border-radius: 12px; padding: 12px 18px; margin-bottom: 16px;
+    font-size: 13px; line-height: 1.6; display: none; background: #e8f0fe; color: #174ea6;
+  }
+  .install {
+    max-width: 900px; display: flex; gap: 10px; margin-bottom: 28px;
+  }
+  .install input {
+    flex: 1; padding: 11px 14px; border: 1px solid #dadce0; border-radius: 10px;
+    font-size: 13px; background: #fff; outline: none;
+  }
+  .install input:focus { border-color: #1a73e8; }
+  button {
+    padding: 10px 18px; border: 0; border-radius: 10px; cursor: pointer;
+    font-size: 13px; background: #e8eaed; color: #202124;
+  }
+  button.primary { background: #1a73e8; color: #fff; }
+  button.danger { background: #fce8e6; color: #a50e0e; }
+  button:hover { filter: brightness(.97); }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 20px; max-width: 900px; }
   .card {
     background: #fff; border-radius: 16px; padding: 28px 20px; cursor: pointer;
@@ -30,6 +49,7 @@
     position: absolute; top: 14px; right: 14px; font-size: 11px; color: #b06000;
     background: #fef7e0; border-radius: 999px; padding: 2px 8px;
   }
+  .badge.pending { color: #a50e0e; background: #fce8e6; }
   .icon {
     width: 52px; height: 52px; border-radius: 14px; margin-bottom: 16px;
     display: flex; align-items: center; justify-content: center;
@@ -37,14 +57,83 @@
   }
   .name { font-size: 16px; font-weight: 600; margin-bottom: 6px; }
   .desc { font-size: 13px; color: #5f6368; line-height: 1.5; }
+  .card-actions { display: flex; gap: 8px; margin-top: 14px; }
+  .card-actions button { padding: 6px 12px; font-size: 12px; border-radius: 8px; }
   .empty { color: #5f6368; font-size: 14px; }
+  .overlay {
+    position: fixed; inset: 0; background: rgba(32,33,36,.45); display: none;
+    align-items: center; justify-content: center; z-index: 10;
+  }
+  .dialog {
+    background: #fff; border-radius: 16px; padding: 28px; width: min(480px, 92vw);
+    box-shadow: 0 12px 40px rgba(0,0,0,.25);
+  }
+  .dialog h2 { font-size: 18px; margin-bottom: 8px; }
+  .dialog p { font-size: 13px; color: #5f6368; line-height: 1.6; margin-bottom: 14px; }
+  .perm {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 9px 12px; border: 1px solid #e8eaed; border-radius: 10px; margin-bottom: 8px;
+    font-size: 13px;
+  }
+  .perm .tag { font-size: 11px; border-radius: 999px; padding: 2px 8px; }
+  .perm .tag.ok { background: #e6f4ea; color: #137333; }
+  .perm .tag.new { background: #fce8e6; color: #a50e0e; }
+  .dialog-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
+  .settings {
+    max-width: 900px; margin-top: 36px; background: #fff; border-radius: 16px;
+    padding: 24px; box-shadow: 0 1px 3px rgba(60,64,67,.15);
+  }
+  .settings h2 { font-size: 17px; margin-bottom: 6px; }
+  .settings p { font-size: 13px; color: #5f6368; line-height: 1.6; margin-bottom: 14px; }
+  .settings .row { display: flex; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  .settings label { font-size: 12px; color: #5f6368; display: block; margin-bottom: 4px; }
+  .settings input {
+    padding: 10px 12px; border: 1px solid #dadce0; border-radius: 10px;
+    font-size: 13px; background: #fff; outline: none; width: 100%;
+  }
+  .settings input:focus { border-color: #1a73e8; }
+  .settings .field { flex: 1; min-width: 200px; }
+  .settings .meta { font-size: 12px; color: #80868b; line-height: 1.8; margin-top: 14px; word-break: break-all; }
+  .ai-state { font-size: 13px; margin-bottom: 12px; }
+  .ai-state.ok { color: #137333; }
+  .ai-state.off { color: #b06000; }
 </style>
 </head>
 <body>
   <h1>应用启动器</h1>
-  <p class="sub">本地应用底座 · APP 来自 jm-daemon 注册表</p>
+  <p class="sub">本地应用底座 · APP 来自 jm-daemon 注册表 · 每 APP 独立 origin 隔离</p>
   <div class="daemon" id="daemon"></div>
+  <div class="message" id="message"></div>
+  <div class="install">
+    <input id="install-path" placeholder="安装 APP：输入本地目录或 .zip 包的完整路径，如 /Users/me/my-app">
+    <button class="primary" id="install-btn">安装 APP</button>
+  </div>
   <div class="grid" id="grid"><div class="empty">正在从 daemon 读取 APP 注册表…</div></div>
+
+  <div class="settings" id="settings">
+    <h2>设置</h2>
+    <p>AI 模型由底座统一保管：密钥只存在本机数据目录的 ai.json（0600），
+       永不下发到 APP 页面。支持 OpenAI 兼容接口与本地 Ollama
+       （如 http://127.0.0.1:11434/v1，模型 qwen2.5:7b，密钥可留空）。</p>
+    <div class="ai-state off" id="ai-state">AI 模型：读取中…</div>
+    <div class="row">
+      <div class="field"><label for="ai-base-url">接口地址 base_url</label>
+        <input id="ai-base-url" placeholder="http://127.0.0.1:11434/v1"></div>
+      <div class="field"><label for="ai-model">模型 model</label>
+        <input id="ai-model" placeholder="qwen2.5:7b"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label for="ai-api-key">API 密钥（留空表示不修改已保存的密钥）</label>
+        <input id="ai-api-key" type="password" placeholder="sk-…（本地 Ollama 可留空）" autocomplete="off"></div>
+      <button class="primary" id="ai-save" style="align-self:flex-end">保存 AI 配置</button>
+    </div>
+    <div class="meta" id="settings-meta"></div>
+  </div>
+
+  <div class="overlay" id="overlay">
+    <div class="dialog" id="dialog"></div>
+  </div>
+
 <script>
   function send(cmd) { console.log("__BASE_CMD__" + JSON.stringify(cmd)); }
   function esc(s) {
@@ -52,29 +141,189 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
-  // Shell pushes {daemon:{state,origin,message}, apps:[AppInfo]} here.
+  var PERM_LABELS = {
+    'data.kv': 'KV 数据存储（自己的项目）',
+    'data.collections': '文档数据存储（自己的项目）',
+    'files': '文件存储（自己的项目）',
+    'ai.chat': '调用 AI 网关（模型密钥由底座保管）',
+    'functions': '后端 JS 函数/自定义路由（沙箱执行）',
+    'tasks': '定时任务/爬虫任务'
+  };
+  var appsById = {};
+
+  function closeDialog() { document.getElementById('overlay').style.display = 'none'; }
+  document.getElementById('overlay').addEventListener('click', function (e) {
+    if (e.target === this) closeDialog();
+  });
+
+  function showApprove(app) {
+    var approved = app.approved_permissions || [];
+    var rows = (app.permissions || []).map(function (p) {
+      var isNew = approved.indexOf(p) < 0;
+      return '<div class="perm"><span>' + esc(PERM_LABELS[p] || p) +
+        ' <span style="color:#80868b">' + esc(p) + '</span></span>' +
+        '<span class="tag ' + (isNew ? 'new' : 'ok') + '">' +
+        (isNew ? '待批准' : '已批准') + '</span></div>';
+    }).join('');
+    if (!rows) rows = '<p>该 APP 未声明任何权限。</p>';
+    var hosts = (app.fetch_hosts || []).length
+      ? '<p>后端函数/爬虫可访问的域名：' + esc(app.fetch_hosts.join('、')) + '</p>' : '';
+    document.getElementById('dialog').innerHTML =
+      '<h2>' + esc(app.icon || '🧩') + ' ' + esc(app.name) + ' 请求权限</h2>' +
+      '<p>' + esc(app.description || '') + '</p>' +
+      '<p>批准后该 APP 才能使用下列能力（数据只限它自己的项目，运行在独立 origin ' +
+      esc(app.entry_url || '') + '）。未批准的权限会被底座拒绝。</p>' +
+      rows + hosts +
+      '<div class="dialog-actions">' +
+      '<button id="dlg-cancel">取消</button>' +
+      '<button class="primary" id="dlg-approve">批准并启用</button></div>';
+    document.getElementById('overlay').style.display = 'flex';
+    document.getElementById('dlg-cancel').onclick = closeDialog;
+    document.getElementById('dlg-approve').onclick = function () {
+      closeDialog();
+      send({ type: 'approve_app', app: app.id });
+    };
+  }
+
+  function showUninstall(app) {
+    document.getElementById('dialog').innerHTML =
+      '<h2>卸载「' + esc(app.name) + '」？</h2>' +
+      '<p>保留数据：只删 APP 包和权限批准，项目数据还在，重装后批准权限即可继续用。<br>' +
+      '删除数据：项目数据库和文件一并删除，不可恢复。</p>' +
+      '<div class="dialog-actions">' +
+      '<button id="dlg-cancel">取消</button>' +
+      '<button id="dlg-keep">保留数据卸载</button>' +
+      '<button class="danger" id="dlg-delete">删除数据卸载</button></div>';
+    document.getElementById('overlay').style.display = 'flex';
+    document.getElementById('dlg-cancel').onclick = closeDialog;
+    document.getElementById('dlg-keep').onclick = function () {
+      closeDialog();
+      send({ type: 'uninstall_app', app: app.id, delete_data: false });
+    };
+    document.getElementById('dlg-delete').onclick = function () {
+      closeDialog();
+      send({ type: 'uninstall_app', app: app.id, delete_data: true });
+    };
+  }
+
+  document.getElementById('install-btn').onclick = function () {
+    var input = document.getElementById('install-path');
+    var path = input.value.trim();
+    if (!path) { input.focus(); return; }
+    input.value = '';
+    var msg = document.getElementById('message');
+    msg.style.display = 'block';
+    msg.textContent = '正在导入 ' + path + ' …';
+    send({ type: 'install_app', path: path });
+  };
+  document.getElementById('install-path').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') document.getElementById('install-btn').click();
+  });
+
+  var aiFormDirty = false;
+  ['ai-base-url', 'ai-model', 'ai-api-key'].forEach(function (id) {
+    document.getElementById(id).addEventListener('input', function () { aiFormDirty = true; });
+  });
+  document.getElementById('ai-save').onclick = function () {
+    var baseUrl = document.getElementById('ai-base-url').value.trim();
+    var model = document.getElementById('ai-model').value.trim();
+    var apiKey = document.getElementById('ai-api-key').value.trim();
+    if (!baseUrl || !model) {
+      var msg = document.getElementById('message');
+      msg.style.display = 'block';
+      msg.textContent = '请填写接口地址和模型名再保存。';
+      return;
+    }
+    aiFormDirty = false;
+    document.getElementById('ai-api-key').value = '';
+    send({ type: 'save_ai_config', base_url: baseUrl, model: model, api_key: apiKey });
+  };
+
+  function renderSettings(settings, daemonState) {
+    if (!settings) return;
+    var ai = settings.ai;
+    var stateEl = document.getElementById('ai-state');
+    if (!ai) {
+      stateEl.className = 'ai-state off';
+      stateEl.textContent = daemonState === 'failed'
+        ? 'AI 模型：daemon 未运行，配置不可用（先解决上面的 daemon 错误）。'
+        : 'AI 模型：无法读取配置（远程 daemon 需设置 JM_MASTER_TOKEN）。';
+    } else if (ai.configured) {
+      stateEl.className = 'ai-state ok';
+      stateEl.textContent = '● AI 模型已配置：' + (ai.model || '') +
+        (ai.has_api_key ? '（已保存密钥）' : '（无密钥，本地模型）') +
+        (ai.env_override ? '；注意 JM_AI_* 环境变量正在覆盖此配置' : '');
+    } else {
+      stateEl.className = 'ai-state off';
+      stateEl.textContent = '○ AI 模型未配置：填写下面三项保存后，侧边栏自然指令与 AI 功能即可用。';
+    }
+    if (ai && !aiFormDirty) {
+      document.getElementById('ai-base-url').value = ai.base_url || '';
+      document.getElementById('ai-model').value = ai.model || '';
+    }
+    document.getElementById('settings-meta').innerHTML =
+      'jmspace 版本：' + esc(settings.version || '') + '<br>' +
+      '数据目录：' + esc(settings.data_dir || '') + '（项目数据、AI 配置、用户 APP 都在这里，备份拷走整个目录即可）<br>' +
+      '内置 APP 目录：' + esc(settings.apps_dir || '') +
+      (settings.apps_dir_exists ? '' : '（不存在！内置 APP 将为空，请确认安装包完整或设置 JM_APPS_DIR）');
+  }
+
+  // Shell pushes {daemon:{state,origin,message}, apps:[AppInfo], message, settings} here.
   window.__baseLauncherOnState = function (state) {
     var d = state.daemon || {};
     var banner = document.getElementById('daemon');
     banner.className = 'daemon ' + (d.state === 'failed' ? 'failed' : 'ok');
-    banner.textContent = (d.state === 'failed' ? '⚠ ' : '● ') + (d.message || '');
+    banner.textContent = (d.state === 'failed' ? '⚠ ' : '● ') + (d.message || '') +
+      (d.state === 'failed'
+        ? '。APP 与数据暂时不可用；请确认安装包完整（jm-daemon 与外壳同目录）、8787 端口未被占用，或设置 JM_DAEMON_BIN / JM_DAEMON_URL 后重启。数据目录见下方「设置」。'
+        : '');
+    renderSettings(state.settings, d.state);
+    var msg = document.getElementById('message');
+    if (state.message) {
+      msg.style.display = 'block';
+      msg.textContent = state.message;
+    }
     var grid = document.getElementById('grid');
     grid.innerHTML = '';
+    appsById = {};
     var apps = state.apps || [];
     if (!apps.length) {
       grid.innerHTML = '<div class="empty">注册表为空：daemon 未运行或 apps 目录下没有 APP（manifest.json）。</div>';
       return;
     }
     apps.forEach(function (app) {
+      appsById[app.id] = app;
+      var pending = (app.pending_permissions || []).length > 0;
+      var badge = '';
+      if (!app.built) badge = '<span class="badge">未构建</span>';
+      else if (app.approval_state === 'pending') badge = '<span class="badge pending">待批准权限</span>';
+      else if (app.approval_state === 'partial') badge = '<span class="badge pending">有新权限待批准</span>';
+      else if (app.source === 'ai') badge = '<span class="badge">AI 生成</span>';
+      else if (app.source === 'user') badge = '<span class="badge">用户安装</span>';
+      var actions = '';
+      if (pending) actions += '<button class="primary" data-act="approve">批准权限</button>';
+      if (app.source !== 'builtin') actions += '<button data-act="uninstall">卸载</button>';
       var el = document.createElement('div');
       el.className = 'card' + (app.built ? '' : ' unbuilt');
-      el.innerHTML =
-        (app.built ? '' : '<span class="badge">未构建</span>') +
+      el.innerHTML = badge +
         '<div class="icon" style="background:' + esc(app.color || '#5f6368') + '">' +
           esc(app.icon || '🧩') + '</div>' +
         '<div class="name">' + esc(app.name) + '</div>' +
-        '<div class="desc">' + esc(app.description || '') + '</div>';
-      el.onclick = function () { send({ type: 'open_app', app: app.id }); };
+        '<div class="desc">' + esc(app.description || '') + '</div>' +
+        (actions ? '<div class="card-actions">' + actions + '</div>' : '');
+      el.onclick = function () {
+        // Fully unapproved apps go to the approval dialog first;
+        // partially approved ones open with their approved set.
+        if (app.approval_state === 'pending') showApprove(app);
+        else send({ type: 'open_app', app: app.id });
+      };
+      el.querySelectorAll('button[data-act]').forEach(function (btn) {
+        btn.onclick = function (e) {
+          e.stopPropagation();
+          if (btn.dataset.act === 'approve') showApprove(app);
+          else showUninstall(app);
+        };
+      });
       grid.appendChild(el);
     });
   };

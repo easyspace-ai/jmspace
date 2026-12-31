@@ -287,8 +287,7 @@ fn push_sidebar_state() {
     };
     let payload = serde_json::json!({ "tab_title": title, "tab_url": url });
     if let Some(frame) = sidebar_browser().and_then(|b| b.main_frame()) {
-        let script =
-            format!("window.__baseAgentOnState && window.__baseAgentOnState({payload});");
+        let script = format!("window.__baseAgentOnState && window.__baseAgentOnState({payload});");
         frame.execute_java_script(
             Some(&CefString::from(script.as_str())),
             Some(&CefString::from("base://sidebar")),
@@ -353,15 +352,22 @@ pub fn push_state() {
 /// registry is fetched from the daemon over HTTP (no CORS needed:
 /// the shell, not the page, does the fetch).
 pub fn push_launcher_state() {
+    push_launcher_state_msg(None);
+}
+
+/// Same, with a one-shot result message for the launcher banner
+/// (install/approve/uninstall outcomes).
+pub fn push_launcher_state_msg(message: Option<String>) {
     let origin = daemon::origin();
     let apps = daemon::fetch_registry(&origin);
     let payload = serde_json::json!({
         "daemon": daemon::status(),
         "apps": apps,
+        "message": message,
+        "settings": daemon::settings_json(),
     });
-    let script = format!(
-        "window.__baseLauncherOnState && window.__baseLauncherOnState({payload});"
-    );
+    let script =
+        format!("window.__baseLauncherOnState && window.__baseLauncherOnState({payload});");
     let browsers: Vec<Browser> = {
         let sh = lock();
         sh.tabs
@@ -428,22 +434,102 @@ fn handle_command(cmd: Command) {
         Command::ToggleSidebar => toggle_sidebar(),
         Command::AgentTool { call } => agent::run(call),
         Command::AgentInstruction { text } => agent::run_instruction(&text),
+        Command::AgentCreateApp {
+            prompt,
+            revise_app_id,
+        } => agent::create_app(&prompt, revise_app_id),
+        Command::AgentInstallDraft { draft_id } => agent::install_draft(&draft_id),
+        Command::AgentDiscardDraft { draft_id } => agent::discard_draft(&draft_id),
+        Command::AgentRollbackApp { app_id } => agent::rollback_app(&app_id),
         Command::OpenApp { app } => {
-            // Hosted apps are served by jm-daemon; the shell only
-            // builds the URL, it never links daemon code. Which apps
-            // are built comes from the daemon registry, not a
-            // hardcoded list; unbuilt apps get the placeholder page.
+            // Hosted apps are served by jm-daemon from their own
+            // origin (<app>.localhost:<port>); the registry entry
+            // carries that URL. Unbuilt apps get the placeholder.
             let origin = daemon::origin();
-            let built = daemon::fetch_registry(&origin)
-                .iter()
-                .any(|a| a.id == app && a.built);
-            if built {
-                navigate_active(&format!("{origin}/apps/{app}/"));
-            } else {
-                navigate_active(&format!("base://app/{app}"));
+            let info = daemon::fetch_registry(&origin)
+                .into_iter()
+                .find(|a| a.id == app);
+            match info {
+                Some(info) if info.built && info.entry_url.starts_with("http") => {
+                    navigate_active(&info.entry_url)
+                }
+                Some(info) if info.built => navigate_active(&daemon::app_url(&app)),
+                _ => navigate_active(&format!("base://app/{app}")),
             }
         }
+        Command::InstallApp { path } => {
+            app_admin_action(
+                "/api/apps/import".to_string(),
+                serde_json::json!({ "path": path }),
+                "已导入，请在启动器确认权限后启用。".to_string(),
+            );
+        }
+        Command::ApproveApp { app } => {
+            app_admin_action(
+                format!("/api/apps/{app}/approve"),
+                serde_json::json!({}),
+                "权限已批准，APP 可正常使用。".to_string(),
+            );
+        }
+        Command::SaveAiConfig {
+            base_url,
+            model,
+            api_key,
+        } => {
+            app_admin_action(
+                "/api/ai/config".to_string(),
+                serde_json::json!({
+                    "base_url": base_url,
+                    "model": model,
+                    "api_key": api_key,
+                }),
+                "AI 模型配置已保存，立即生效。".to_string(),
+            );
+        }
+        Command::UninstallApp { app, delete_data } => {
+            app_admin_action(
+                format!("/api/apps/{app}/uninstall"),
+                serde_json::json!({ "delete_data": delete_data }),
+                if delete_data {
+                    "已卸载，数据已删除。".to_string()
+                } else {
+                    "已卸载，数据已保留（重装后仍在，需重新批准权限）。".to_string()
+                },
+            );
+        }
     }
+}
+
+wrap_task! {
+    struct LauncherMsgTask {
+        message: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let message = self.message.lock().expect("launcher msg").take();
+            push_launcher_state_msg(message);
+        }
+    }
+}
+
+/// Run a master-token app-admin call off the UI thread, then
+/// refresh the launcher with the outcome.
+fn app_admin_action(path: String, body: serde_json::Value, ok_message: String) {
+    std::thread::spawn(move || {
+        let message = match daemon::master_post(&path, &body, 60) {
+            Ok(v) => {
+                // Import returns the AppInfo; name it in the banner.
+                match v.get("name").and_then(|n| n.as_str()) {
+                    Some(name) => format!("「{name}」{ok_message}"),
+                    None => ok_message,
+                }
+            }
+            Err(e) => format!("操作失败：{e}"),
+        };
+        let mut task = LauncherMsgTask::new(Arc::new(Mutex::new(Some(message))));
+        post_task(ThreadId::UI, Some(&mut task));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,7 +1200,11 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
             .parse::<i32>()
             .unwrap_or(0);
 
-    let cache_path = std::env::temp_dir().join("base-shell-cache");
+    // Browser profile/cache lives in the per-user data dir (not
+    // /tmp), so cookies/site data persist like a real browser and
+    // everything user-owned is under one backup-able directory.
+    let cache_path = daemon::data_dir().join("cef-cache");
+    let _ = std::fs::create_dir_all(&cache_path);
     let no_sandbox = !cfg!(feature = "sandbox")
         || cmd_line.has_switch(Some(&CefString::from("no-sandbox"))) == 1;
     let settings = Settings {

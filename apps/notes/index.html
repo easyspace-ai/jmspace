@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>笔记</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(160deg, #f8fafd 0%, #e8eef7 100%);
+    color: #202124; height: 100vh; display: flex; overflow: hidden;
+  }
+  aside {
+    width: 300px; flex: none; display: flex; flex-direction: column;
+    background: rgba(255,255,255,.72); border-right: 1px solid #dde3ec;
+  }
+  .side-head { padding: 20px 18px 12px; }
+  .side-head h1 { font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+  .side-head h1 .icon {
+    width: 34px; height: 34px; border-radius: 9px; background: #f9ab00; color: #fff;
+    display: flex; align-items: center; justify-content: center; font-size: 17px;
+  }
+  .side-head p { color: #5f6368; font-size: 12px; margin-top: 6px; }
+  .tools { display: flex; gap: 8px; padding: 4px 18px 14px; }
+  .tools input {
+    flex: 1; min-width: 0; border: 1px solid #d5dbe6; border-radius: 9px;
+    padding: 8px 11px; font-size: 13px; background: #fff; outline: none;
+  }
+  .tools input:focus { border-color: #f9ab00; }
+  button {
+    border: none; border-radius: 9px; padding: 8px 14px; font-size: 13px;
+    cursor: pointer; background: #eef1f6; color: #202124; white-space: nowrap;
+  }
+  button:hover { background: #e2e8f2; }
+  button.primary { background: #f9ab00; color: #fff; font-weight: 600; }
+  button.primary:hover { background: #e09c00; }
+  button.danger:hover { background: #fce8e6; color: #a50e0e; }
+  button.active { background: #202124; color: #fff; }
+  #list { flex: 1; overflow-y: auto; padding: 2px 10px 14px; }
+  .note {
+    padding: 11px 12px; border-radius: 11px; cursor: pointer; margin-bottom: 4px;
+  }
+  .note:hover { background: #eef1f6; }
+  .note.selected { background: #fef3d8; }
+  .note .t { font-size: 14px; font-weight: 600; display: flex; gap: 6px; align-items: baseline; }
+  .note .t .pin { color: #f9ab00; font-size: 12px; }
+  .note .t span.title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .note .s {
+    font-size: 12px; color: #5f6368; margin-top: 3px; line-height: 1.5;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .note .d { font-size: 11px; color: #9aa0a6; margin-top: 4px; }
+  .empty { color: #80868b; font-size: 13px; text-align: center; padding: 36px 16px; line-height: 1.7; }
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 22px 30px 18px; }
+  .editor-card {
+    flex: 1; display: flex; flex-direction: column; min-height: 0;
+    background: #fff; border-radius: 16px; box-shadow: 0 1px 3px rgba(60,64,67,.15);
+    padding: 22px 28px 16px;
+  }
+  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .bar .spacer { flex: 1; }
+  #save-state { font-size: 12px; color: #80868b; }
+  #title {
+    border: none; outline: none; font-size: 26px; font-weight: 700; width: 100%;
+    padding: 6px 0 10px; color: #202124; background: transparent;
+  }
+  #title::placeholder { color: #bdc1c6; }
+  #body {
+    flex: 1; border: none; outline: none; resize: none; width: 100%;
+    font: 15px/1.75 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    color: #202124; background: transparent;
+  }
+  #preview { flex: 1; overflow-y: auto; font-size: 15px; line-height: 1.8; display: none; }
+  #preview h1 { font-size: 24px; margin: 14px 0 8px; }
+  #preview h2 { font-size: 20px; margin: 14px 0 8px; }
+  #preview h3 { font-size: 17px; margin: 12px 0 6px; }
+  #preview p { margin: 8px 0; }
+  #preview ul, #preview ol { margin: 8px 0 8px 24px; }
+  #preview blockquote { border-left: 3px solid #f9ab00; padding-left: 14px; color: #5f6368; margin: 10px 0; }
+  #preview code { background: #f1f3f4; border-radius: 5px; padding: 1px 6px; font-size: 13px; }
+  #preview pre { background: #202124; color: #e8eaed; border-radius: 11px; padding: 14px 16px; overflow-x: auto; margin: 10px 0; }
+  #preview pre code { background: none; padding: 0; color: inherit; }
+  #preview hr { border: none; border-top: 1px solid #e0e4ec; margin: 16px 0; }
+  #preview a { color: #1a73e8; }
+  #banner {
+    display: none; background: #fce8e6; color: #a50e0e; border-radius: 11px;
+    padding: 11px 16px; font-size: 13px; margin-bottom: 14px; line-height: 1.6;
+  }
+  .placeholder { flex: 1; display: flex; align-items: center; justify-content: center; color: #80868b; font-size: 14px; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="side-head">
+    <h1><span class="icon">📝</span>笔记</h1>
+    <p id="count">数据存 jmspace 底座 · 项目 notes</p>
+  </div>
+  <div class="tools">
+    <input id="search" type="search" placeholder="搜索笔记…">
+    <button id="new-note" class="primary">＋ 新建</button>
+  </div>
+  <div id="list"></div>
+</aside>
+<main>
+  <div id="banner"></div>
+  <div class="editor-card" id="editor" style="display:none">
+    <div class="bar">
+      <button id="mode-edit" class="active">编辑</button>
+      <button id="mode-preview">预览</button>
+      <span class="spacer"></span>
+      <span id="save-state"></span>
+      <button id="pin-btn">置顶</button>
+      <button id="delete-btn" class="danger">删除</button>
+    </div>
+    <input id="title" placeholder="无标题">
+    <textarea id="body" placeholder="开始写…支持 Markdown：# 标题、**粗体**、- 列表、> 引用、`代码`"></textarea>
+    <div id="preview"></div>
+  </div>
+  <div class="placeholder" id="placeholder">选择一篇笔记，或点「＋ 新建」开始写</div>
+</main>
+<script>
+  // Data goes through the daemon collections API with the capability
+  // token the daemon injected into this page (window.__JM_APP__).
+  var app = window.__JM_APP__ || {};
+  var project = app.project || 'notes';
+  var API = location.origin + '/api/projects/' + encodeURIComponent(project) + '/collections/notes';
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = Object.assign({ 'content-type': 'application/json' },
+      app.token ? { authorization: 'Bearer ' + app.token } : {});
+    return fetch(API + path, opts).then(function (res) {
+      if (!res.ok) return res.text().then(function (t) { throw new Error('底座 ' + res.status + '：' + t); });
+      return res.status === 204 ? null : res.json();
+    });
+  }
+
+  var notes = [], currentId = null, saveTimer = null, dirty = false;
+  var $ = function (id) { return document.getElementById(id); };
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+  function fmtTime(ts) {
+    var d = new Date(ts), now = new Date();
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    var hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    if (d.toDateString() === now.toDateString()) return '今天 ' + hm;
+    return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm;
+  }
+  function showError(e) {
+    var b = $('banner');
+    b.style.display = 'block';
+    b.textContent = '⚠ ' + (e && e.message ? e.message : e) + '（请确认 jm-daemon 正在运行，且本页由底座托管打开）';
+  }
+  function clearError() { $('banner').style.display = 'none'; }
+
+  function sorted() {
+    return notes.slice().sort(function (a, b) {
+      if (!!b.pinned !== !!a.pinned) return b.pinned ? 1 : -1;
+      return (b.updated_at || 0) - (a.updated_at || 0);
+    });
+  }
+  function renderList() {
+    var q = $('search').value.trim().toLowerCase();
+    var items = sorted().filter(function (n) {
+      return !q || (n.title + '\n' + n.body).toLowerCase().indexOf(q) >= 0;
+    });
+    $('count').textContent = '共 ' + notes.length + ' 篇 · 数据存底座项目 ' + project;
+    if (!items.length) {
+      $('list').innerHTML = '<div class="empty">' +
+        (q ? '没有匹配「' + esc(q) + '」的笔记' : '还没有笔记<br>点「＋ 新建」写第一篇') + '</div>';
+      return;
+    }
+    $('list').innerHTML = items.map(function (n) {
+      var snippet = (n.body || '').replace(/[#>*`\-]/g, '').trim().slice(0, 80);
+      return '<div class="note' + (n.id === currentId ? ' selected' : '') + '" data-id="' + esc(n.id) + '">' +
+        '<div class="t">' + (n.pinned ? '<span class="pin">📌</span>' : '') +
+        '<span class="title">' + esc(n.title || '无标题') + '</span></div>' +
+        (snippet ? '<div class="s">' + esc(snippet) + '</div>' : '') +
+        '<div class="d">' + fmtTime(n.updated_at) + '</div></div>';
+    }).join('');
+    Array.prototype.forEach.call($('list').querySelectorAll('.note'), function (el) {
+      el.onclick = function () { select(el.getAttribute('data-id')); };
+    });
+  }
+
+  function current() { return notes.find(function (n) { return n.id === currentId; }) || null; }
+
+  function select(id) {
+    flushSave();
+    currentId = id;
+    var n = current();
+    $('editor').style.display = n ? 'flex' : 'none';
+    $('placeholder').style.display = n ? 'none' : 'flex';
+    if (n) {
+      $('title').value = n.title || '';
+      $('body').value = n.body || '';
+      $('pin-btn').textContent = n.pinned ? '取消置顶' : '置顶';
+      $('save-state').textContent = '已保存 · ' + fmtTime(n.updated_at);
+      setMode('edit');
+    }
+    renderList();
+  }
+
+  function markDirty() {
+    var n = current(); if (!n) return;
+    n.title = $('title').value;
+    n.body = $('body').value;
+    dirty = true;
+    $('save-state').textContent = '保存中…';
+    renderList();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSave, 600);
+  }
+  function flushSave() {
+    clearTimeout(saveTimer);
+    var n = current();
+    if (!n || !dirty) return Promise.resolve();
+    dirty = false;
+    n.updated_at = Date.now();
+    return api('/' + encodeURIComponent(n.id), { method: 'PUT', body: JSON.stringify(n) })
+      .then(function () { clearError(); $('save-state').textContent = '已保存 · ' + fmtTime(n.updated_at); renderList(); })
+      .catch(function (e) { dirty = true; showError(e); });
+  }
+
+  function setMode(mode) {
+    var preview = mode === 'preview';
+    $('mode-edit').className = preview ? '' : 'active';
+    $('mode-preview').className = preview ? 'active' : '';
+    $('body').style.display = preview ? 'none' : 'block';
+    $('preview').style.display = preview ? 'block' : 'none';
+    if (preview) $('preview').innerHTML = renderMarkdown($('body').value) || '<p style="color:#9aa0a6">（空）</p>';
+  }
+
+  // Minimal Markdown: headings, bold/italic, inline+block code,
+  // lists, blockquote, hr, links. Everything is escaped first.
+  function renderMarkdown(src) {
+    var lines = String(src || '').split('\n'), html = [], inCode = false, code = [], list = null;
+    function inline(s) {
+      return esc(s)
+        .replace(/`([^`]+)`/g, '<code>$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+        .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+    }
+    function closeList() { if (list) { html.push('</' + list + '>'); list = null; } }
+    lines.forEach(function (line) {
+      if (/^```/.test(line)) {
+        if (inCode) { html.push('<pre><code>' + esc(code.join('\n')) + '</code></pre>'); code = []; inCode = false; }
+        else { closeList(); inCode = true; }
+        return;
+      }
+      if (inCode) { code.push(line); return; }
+      var m;
+      if ((m = line.match(/^(#{1,3})\s+(.*)/))) { closeList(); html.push('<h' + m[1].length + '>' + inline(m[2]) + '</h' + m[1].length + '>'); }
+      else if (/^\s*---+\s*$/.test(line)) { closeList(); html.push('<hr>'); }
+      else if ((m = line.match(/^>\s?(.*)/))) { closeList(); html.push('<blockquote>' + inline(m[1]) + '</blockquote>'); }
+      else if ((m = line.match(/^\s*[-*]\s+(.*)/))) {
+        if (list !== 'ul') { closeList(); html.push('<ul>'); list = 'ul'; }
+        html.push('<li>' + inline(m[1]) + '</li>');
+      } else if ((m = line.match(/^\s*\d+[.、]\s+(.*)/))) {
+        if (list !== 'ol') { closeList(); html.push('<ol>'); list = 'ol'; }
+        html.push('<li>' + inline(m[1]) + '</li>');
+      } else if (line.trim() === '') { closeList(); }
+      else { closeList(); html.push('<p>' + inline(line) + '</p>'); }
+    });
+    if (inCode) html.push('<pre><code>' + esc(code.join('\n')) + '</code></pre>');
+    closeList();
+    return html.join('\n');
+  }
+
+  $('new-note').onclick = function () {
+    flushSave();
+    var now = Date.now();
+    var n = { id: 'note-' + now.toString(36) + Math.random().toString(36).slice(2, 7),
+      title: '', body: '', pinned: false, created_at: now, updated_at: now };
+    api('/' + encodeURIComponent(n.id), { method: 'PUT', body: JSON.stringify(n) })
+      .then(function () { notes.push(n); clearError(); select(n.id); $('title').focus(); })
+      .catch(showError);
+  };
+  $('delete-btn').onclick = function () {
+    var n = current(); if (!n) return;
+    if (!confirm('删除笔记「' + (n.title || '无标题') + '」？')) return;
+    api('/' + encodeURIComponent(n.id), { method: 'DELETE' })
+      .then(function () {
+        notes = notes.filter(function (x) { return x.id !== n.id; });
+        dirty = false; currentId = null;
+        var rest = sorted();
+        select(rest.length ? rest[0].id : null);
+      }).catch(showError);
+  };
+  $('pin-btn').onclick = function () {
+    var n = current(); if (!n) return;
+    n.pinned = !n.pinned;
+    $('pin-btn').textContent = n.pinned ? '取消置顶' : '置顶';
+    dirty = true; flushSave();
+  };
+  $('title').oninput = markDirty;
+  $('body').oninput = markDirty;
+  $('search').oninput = renderList;
+  $('mode-edit').onclick = function () { setMode('edit'); };
+  $('mode-preview').onclick = function () { setMode('preview'); };
+  window.addEventListener('beforeunload', function () { if (dirty) flushSave(); });
+
+  api('').then(function (res) {
+    notes = (res.documents || []).filter(function (d) { return d && d.id; });
+    var items = sorted();
+    select(items.length ? items[0].id : null);
+  }).catch(function (e) { showError(e); renderList(); });
+</script>
+</body>
+</html>

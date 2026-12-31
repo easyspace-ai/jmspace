@@ -4,6 +4,10 @@
 // (the app token injected into the page, or the master token).
 //
 //   GET  /fn/stats              -> per-base table/record counts
+//   schedule statsSnapshot      -> hourly (manifest `schedules`):
+//                                  same counts, snapshotted to
+//                                  KV `stats:latest` by the task
+//                                  engine (permission `tasks`)
 //   POST /fn/inbound/:baseId    -> append one record (webhook-style
 //                                  inbound; header x-inbound-token
 //                                  must match the base's inboundToken)
@@ -12,7 +16,7 @@
 // app's own project and re-checked against manifest permissions
 // (data.collections here).
 
-base.route("GET", "/stats", (req) => {
+function computeStats() {
   const bases = base.collection("bases").list();
   const items = bases.map((b) => ({
     id: b.id,
@@ -33,6 +37,24 @@ base.route("GET", "/stats", (req) => {
     records: items.reduce((acc, b) => acc + b.recordCount, 0),
     items,
   };
+}
+
+base.route("GET", "/stats", (req) => computeStats());
+
+// Task-engine handler: manifest declares `stats-snapshot`
+// (interval 3600s) pointing here. Runs in the same sandbox;
+// writes need the data.kv / data.collections permissions.
+base.schedule("statsSnapshot", (payload) => {
+  const stats = computeStats();
+  const snapshot = {
+    at: new Date().toISOString(),
+    bases: stats.bases,
+    tables: stats.tables,
+    records: stats.records,
+  };
+  base.kv.set("stats:latest", snapshot);
+  base.log("stats snapshot", JSON.stringify(snapshot));
+  return snapshot;
 });
 
 base.route("POST", "/inbound/:baseId", (req) => {

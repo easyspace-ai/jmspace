@@ -7,9 +7,21 @@
     "data.collections",
     "files",
     "ai.chat",
-    "functions"
+    "functions",
+    "data.kv",
+    "tasks"
   ],
   "version": "0.1.0",
   "icon": "📊",
-  "color": "#1a73e8"
+  "color": "#1a73e8",
+  "schedules": [
+    {
+      "name": "stats-snapshot",
+      "kind": "function",
+      "interval_secs": 3600,
+      "params": {
+        "function": "statsSnapshot"
+      }
+    }
+  ]
 }

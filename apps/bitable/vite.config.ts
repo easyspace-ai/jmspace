@@ -4,7 +4,7 @@ import { defineConfig } from 'vite';
 
 // Served by jm-daemon under /apps/bitable/ (static app hosting).
 export default defineConfig({
-  base: '/apps/bitable/',
+  base: './',
   plugins: [react(), tailwindcss()],
   optimizeDeps: {
     include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],

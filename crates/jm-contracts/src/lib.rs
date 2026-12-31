@@ -10,6 +10,42 @@ use serde::{Deserialize, Serialize};
 /// Wire protocol version for bridge commands and the daemon API.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Default per-user data directory (platform convention), used by
+/// both the daemon (standalone) and the shell (when spawning the
+/// daemon) unless `--data-dir` / `JM_DATA_DIR` overrides it:
+/// macOS `~/Library/Application Support/jmspace`,
+/// Windows `%APPDATA%\jmspace`,
+/// Linux `$XDG_DATA_HOME/jmspace` or `~/.local/share/jmspace`.
+/// Falls back to `./jm-data` when no home directory is known.
+pub fn default_data_dir() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("JM_DATA_DIR") {
+        if !p.trim().is_empty() {
+            return std::path::PathBuf::from(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        return std::path::PathBuf::from(home)
+            .join("Library/Application Support/jmspace");
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return std::path::PathBuf::from(appdata).join("jmspace");
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return std::path::PathBuf::from(xdg).join("jmspace");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home).join(".local/share/jmspace");
+        }
+    }
+    std::path::PathBuf::from("jm-data")
+}
+
 // ---------------------------------------------------------------------------
 // App manifest (apps/<id>/manifest.json, later installed app packages)
 // ---------------------------------------------------------------------------
@@ -41,11 +77,56 @@ pub struct AppManifest {
     #[serde(default)]
     pub color: String,
     /// Hostnames the app's backend functions may fetch
-    /// (`base.fetch` in `functions/*.js`). Exact host match,
-    /// optionally with port ("api.example.com", "127.0.0.1:9000").
-    /// Empty = no outbound network from functions.
+    /// (`base.fetch` in `functions/*.js`) and crawl jobs may target.
+    /// Exact host match, optionally with port ("api.example.com",
+    /// "127.0.0.1:9000"). Empty = no outbound network from
+    /// functions/crawl jobs.
     #[serde(default)]
     pub fetch_hosts: Vec<String>,
+    /// Scheduled jobs declared by the app. The daemon syncs these
+    /// into its job store idempotently (keyed by app id + name) and
+    /// re-checks the `tasks` permission (plus `functions` for
+    /// function jobs) on every run. Removing a declaration deletes
+    /// the synced job on the next sync.
+    #[serde(default)]
+    pub schedules: Vec<ManifestSchedule>,
+    /// Zero-build static app: the app directory itself is the web
+    /// root (index.html at apps/<id>/), no dist/ build step. The
+    /// daemon serves it directly and reports it as built. Apps
+    /// without this flag are served from apps/<id>/dist/ only.
+    #[serde(default, rename = "static")]
+    pub static_app: bool,
+    /// Where the app came from: "" / "builtin" (shipped in the repo
+    /// apps dir), "user" (installed into the data dir), "ai"
+    /// (AI-generated, saved after user confirmation). AI apps are
+    /// served with a restrictive CSP and may be revised/rolled back.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// One manifest-declared scheduled job. Exactly one of `cron`
+/// (standard 5-field expression, evaluated in UTC) or
+/// `interval_secs` must be set.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManifestSchedule {
+    /// Stable name within the app; also the sync key.
+    pub name: String,
+    /// "function" (default) or "crawl".
+    #[serde(default = "default_job_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    /// Kind-specific parameters. Function jobs:
+    /// `{"function": "<base.schedule handler name>", "payload": ...}`.
+    /// Crawl jobs: `{"url": ..., "collection": ..., ...}`.
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+fn default_job_kind() -> String {
+    "function".to_string()
 }
 
 /// Canonical capability permission names. Legacy short names from
@@ -65,6 +146,22 @@ pub fn permission_granted(permissions: &[String], required: &str) -> bool {
         .iter()
         .any(|p| normalize_permission(p) == required)
 }
+
+/// Every capability permission the base knows. Manifests may only
+/// declare names from this list (legacy aliases normalize first).
+pub const KNOWN_PERMISSIONS: &[&str] = &[
+    "data.kv",
+    "data.collections",
+    "files",
+    "ai.chat",
+    "functions",
+    "tasks",
+];
+
+/// Permissions an AI-generated app may declare. Generated apps are
+/// frontend-only: no backend functions, no scheduled tasks, so a
+/// generated package can never gain code execution in the daemon.
+pub const GENERATED_APP_PERMISSIONS: &[&str] = &["data.kv", "data.collections", "files", "ai.chat"];
 
 /// One entry of the daemon's app registry (`GET /api/apps`): a
 /// manifest found under the apps dir plus whether its frontend has
@@ -87,8 +184,56 @@ pub struct AppInfo {
     pub color: String,
     /// Frontend built and servable at `entry_url`.
     pub built: bool,
-    /// Same-origin path the daemon serves the app from.
+    /// Absolute per-app origin URL the daemon serves the app from,
+    /// e.g. `http://bitable.localhost:8787/`. Each app gets its
+    /// own origin so apps cannot read each other's injected
+    /// capability token or storage.
     pub entry_url: String,
+    /// Manifest source: "builtin" | "user" | "ai".
+    #[serde(default)]
+    pub source: String,
+    /// Hosts backend functions/crawl jobs may reach (approval UI
+    /// shows these alongside permissions).
+    #[serde(default)]
+    pub fetch_hosts: Vec<String>,
+    /// Permissions the user has approved (builtin apps: all
+    /// declared). The capability token is derived from this set
+    /// and the daemon re-checks against it, so permissions added
+    /// by a new version stay denied until re-approved.
+    #[serde(default)]
+    pub approved_permissions: Vec<String>,
+    /// Declared but not yet approved permissions.
+    #[serde(default)]
+    pub pending_permissions: Vec<String>,
+    /// "approved" | "partial" | "pending".
+    #[serde(default)]
+    pub approval_state: String,
+}
+
+/// `POST /api/apps/import` (master only): install a user app from
+/// a local directory or .zip package on the daemon host. The app
+/// lands in the user apps area unapproved; its declared
+/// permissions take effect only after `approve`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppImportRequest {
+    pub path: String,
+}
+
+/// `POST /api/apps/{app_id}/approve` (master only). Without
+/// `permissions`, approves everything the manifest declares.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppApproveRequest {
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
+}
+
+/// `POST /api/apps/{app_id}/uninstall` (master only). Removes a
+/// user/AI app package; project data is kept unless
+/// `delete_data` is set.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppUninstallRequest {
+    #[serde(default)]
+    pub delete_data: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +282,56 @@ pub enum BridgeCommand {
     /// (strictly validated by `validate_agent_tool_call`).
     AgentInstruction {
         text: String,
+    },
+    /// Ask the AI to generate a new app (or revise an AI app when
+    /// `revise_app_id` is set). The shell calls the daemon's
+    /// master-only generate endpoint, opens the draft preview in a
+    /// new tab, and reports back into the sidebar. Nothing is
+    /// saved until the user confirms with AgentInstallDraft.
+    AgentCreateApp {
+        prompt: String,
+        #[serde(default)]
+        revise_app_id: Option<String>,
+    },
+    /// Confirm a generated draft: install it into the user apps
+    /// area (backing up the previous version on revise).
+    AgentInstallDraft {
+        draft_id: String,
+    },
+    /// Discard a generated draft without saving.
+    AgentDiscardDraft {
+        draft_id: String,
+    },
+    /// Roll an AI app back to its newest backed-up version.
+    AgentRollbackApp {
+        app_id: String,
+    },
+    /// Install a user app from a local directory/.zip path (the
+    /// launcher import entry). Lands unapproved; the launcher
+    /// then shows the permission approval dialog.
+    InstallApp {
+        path: String,
+    },
+    /// Approve an app's declared permissions (launcher dialog).
+    ApproveApp {
+        app: String,
+    },
+    /// Uninstall a user/AI app, optionally deleting its data.
+    UninstallApp {
+        app: String,
+        #[serde(default)]
+        delete_data: bool,
+    },
+    /// Save AI gateway model config from the launcher settings
+    /// form. The shell forwards it to the daemon's master-only
+    /// `POST /api/ai/config`; the key is written to
+    /// `<data-dir>/ai.json` (0600) and never echoed back to any
+    /// page. Empty `api_key` keeps the previously saved key.
+    SaveAiConfig {
+        base_url: String,
+        model: String,
+        #[serde(default)]
+        api_key: String,
     },
 }
 
@@ -389,6 +584,7 @@ pub const AGENT_SUPPORTED_INSTRUCTIONS: &[&str] = &[
     "点击 <元素文本>",
     "填写 <选择器> <值>",
     "存入多维表格（先提取表格/文本，再点保存按钮）",
+    "帮我做一个 <应用>（AI 生成 APP，预览确认后保存）",
 ];
 
 /// Deterministic instruction -> tool call parser (slice 2 stand-in
@@ -426,6 +622,50 @@ pub fn parse_agent_instruction(text: &str) -> Option<AgentToolCall> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// AI-generated apps (daemon master-only generate/install endpoints)
+// ---------------------------------------------------------------------------
+
+/// `POST /api/apps/generate` (master token only). With
+/// `revise_app_id`, the model receives the current app source and
+/// must keep its id + data shape; install then backs up the old
+/// version before replacing it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppGenerateRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub revise_app_id: Option<String>,
+}
+
+/// A generated-but-not-yet-saved app draft. The preview is served
+/// sandboxed (restrictive CSP) with a capability token scoped to
+/// the app's own project, so preview data lands in the same
+/// project the installed app will use.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppDraftInfo {
+    pub draft_id: String,
+    pub app_id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub icon: String,
+    pub color: String,
+    pub permissions: Vec<String>,
+    /// Absolute preview URL on the draft's own origin, e.g.
+    /// "http://draft-….localhost:8787/".
+    pub preview_url: String,
+    /// True when this draft revises an installed AI app.
+    pub revise: bool,
+}
+
+/// `POST /api/apps/drafts/{draft_id}/install` result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppInstallResponse {
+    pub app: AppInfo,
+    /// A previous version was backed up and can be rolled back.
+    pub backup_available: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +775,112 @@ pub struct AiStatusResponse {
     pub base_url_origin: Option<String>,
     pub has_api_key: bool,
     pub provider_hint: String,
+}
+
+/// `POST /api/ai/config` (master only, driven by the launcher
+/// settings form via the shell). Empty `api_key` keeps the
+/// previously saved key, so the form never needs it echoed back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiConfigRequest {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+/// `GET/POST /api/ai/config` (master only). Carries the saved
+/// base_url/model for form prefill; never the API key itself.
+/// `env_override` is true when `JM_AI_*` env vars are set, in
+/// which case they win over the saved file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiConfigResponse {
+    pub configured: bool,
+    pub base_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub env_override: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Task engine: scheduled jobs + run history (daemon system store)
+// ---------------------------------------------------------------------------
+
+/// Job schedule: exactly one of `cron` (5-field, UTC) or
+/// `interval_secs` (>= 1).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobSchedule {
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+}
+
+/// `POST /api/projects/{project}/jobs`. Creating jobs requires the
+/// `tasks` manifest permission (app token) or the master token.
+/// Kinds: "function" runs a `base.schedule(name, handler)` handler
+/// from the app's `functions/*.js`; "crawl" fetches a URL through
+/// the headless layer and writes the extraction into a collection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobCreateRequest {
+    pub name: String,
+    pub kind: String,
+    pub schedule: JobSchedule,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub id: String,
+    pub project: String,
+    pub name: String,
+    pub kind: String,
+    pub schedule: JobSchedule,
+    pub params: serde_json::Value,
+    pub enabled: bool,
+    /// "api" (created via REST) or "manifest" (synced declaration).
+    pub source: String,
+    /// Unix seconds; null when disabled.
+    pub next_run_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobListResponse {
+    pub project: String,
+    pub jobs: Vec<JobInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobRunInfo {
+    pub id: String,
+    pub job_id: String,
+    pub project: String,
+    /// "schedule" or "manual".
+    pub trigger: String,
+    /// "running" | "succeeded" | "failed".
+    pub status: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub log: Vec<String>,
+    /// Kind-specific result summary (null while running/on failure).
+    pub result: serde_json::Value,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobRunListResponse {
+    pub project: String,
+    pub job_id: String,
+    pub runs: Vec<JobRunInfo>,
 }
 
 /// Project ids become file names (one SQLite file per project),

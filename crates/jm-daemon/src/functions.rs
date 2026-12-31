@@ -27,6 +27,12 @@
 //! `JM_FN_TIMEOUT_MS`), 64 MiB memory, 512 KiB stack; host calls
 //! have their own timeouts (fetch 5s, AI per gateway config).
 //! Handlers are synchronous; returning a Promise is an error.
+//!
+//! Scheduled jobs (task engine) reuse the same sandbox: a file may
+//! also register `base.schedule("name", (payload) => {...})`
+//! handlers, invoked by function jobs declared in the manifest
+//! `schedules` list or created via the jobs API. `base.log` output
+//! is captured into the job run record.
 
 use crate::{
     AI_NOT_CONFIGURED, AppState, Caller, ai_upstream, authenticate, err, load_ai_config,
@@ -123,7 +129,7 @@ pub(crate) async fn fn_dispatch(
     }
     // Functions belong to an app: the manifest must exist and
     // declare `functions`, even for the master token / --no-auth.
-    let Some(manifest) = state.manifests().into_iter().find(|m| m.id == project) else {
+    let Some(manifest) = state.effective_manifests().into_iter().find(|m| m.id == project) else {
         return err(StatusCode::NOT_FOUND, "app not found").into_response();
     };
     if !permission_granted(&manifest.permissions, "functions") {
@@ -306,6 +312,8 @@ fn match_pattern(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
 struct FnEnv {
     state: AppState,
     manifest: AppManifest,
+    /// base.log lines, captured for job run records.
+    logs: std::sync::Mutex<Vec<String>>,
 }
 
 impl FnEnv {
@@ -337,25 +345,77 @@ fn json_error(status: StatusCode, message: &str) -> (StatusCode, String, String)
     )
 }
 
-fn run_function(
+/// Outcome of one scheduled-function invocation.
+pub(crate) struct ScheduledOutcome {
+    pub result: serde_json::Value,
+    pub logs: Vec<String>,
+}
+
+/// Run a `base.schedule(name, handler)` handler in the same
+/// sandbox as HTTP function routes. Caller (task engine) has
+/// already re-checked `tasks` + `functions` permissions.
+pub(crate) fn run_scheduled_function(
     state: &AppState,
     manifest: &AppManifest,
-    request: &FnRequest,
-) -> (StatusCode, String, String) {
-    let sources = match load_sources(state, &manifest.id) {
-        Ok(s) => s,
-        Err((status, msg)) => return json_error(status, &msg),
-    };
+    name: &str,
+    payload: &serde_json::Value,
+) -> Result<ScheduledOutcome, (String, Vec<String>)> {
+    let sources = load_sources(state, &manifest.id).map_err(|(_, msg)| (msg, Vec::new()))?;
     if sources.is_empty() {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "app declares functions but has no functions/*.js files",
-        );
+        return Err((
+            "app declares functions but has no functions/*.js files".into(),
+            Vec::new(),
+        ));
     }
-    let runtime = match Runtime::new() {
-        Ok(r) => r,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
+    let env = Arc::new(FnEnv {
+        state: state.clone(),
+        manifest: manifest.clone(),
+        logs: std::sync::Mutex::new(Vec::new()),
+    });
+    let outcome = with_sandbox(&env, |ctx, routes, schedules| {
+        install_base(ctx, &env, routes, schedules)?;
+        eval_sources(ctx, &sources)?;
+        let schedules = schedules.borrow();
+        let Some(handler) = schedules.iter().find(|(n, _)| n == name).map(|(_, h)| h) else {
+            let known: Vec<&str> = schedules.iter().map(|(n, _)| n.as_str()).collect();
+            return Err(format!(
+                "no base.schedule handler named {name:?} (registered: {known:?})"
+            ));
+        };
+        let arg = parse_json(ctx, &payload.to_string())?;
+        let value = handler
+            .call::<_, Value>((arg,))
+            .map_err(|e| js_error(ctx, e))?;
+        if value.is_promise() {
+            return Err(
+                "async scheduled handlers are not supported; capability APIs are synchronous"
+                    .to_string(),
+            );
+        }
+        match stringify(ctx, &value)? {
+            Some(text) => Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)),
+            None => Ok(serde_json::Value::Null),
+        }
+    });
+    let logs = env.logs.lock().expect("log mutex").clone();
+    match outcome {
+        Ok(result) => Ok(ScheduledOutcome { result, logs }),
+        Err(msg) => Err((msg, logs)),
+    }
+}
+
+type Routes<'js> = Rc<RefCell<Vec<Route<'js>>>>;
+type Schedules<'js> = Rc<RefCell<Vec<(String, Function<'js>)>>>;
+
+/// Fresh QuickJS runtime+context with the standard limits; the
+/// closure receives the route/schedule registries that
+/// `install_base` fills. Registries are cleared afterwards to
+/// break reference cycles before runtime free.
+fn with_sandbox<T>(
+    env: &Arc<FnEnv>,
+    f: impl for<'js> FnOnce(&Ctx<'js>, &Routes<'js>, &Schedules<'js>) -> Result<T, String>,
+) -> Result<T, String> {
+    let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(STACK_LIMIT);
     let deadline = Instant::now() + fn_timeout();
@@ -371,37 +431,62 @@ fn run_function(
             }
         })));
     }
-    let context = match Context::full(&runtime) {
-        Ok(c) => c,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-    let env = Arc::new(FnEnv {
-        state: state.clone(),
-        manifest: manifest.clone(),
-    });
-    let result = context.with(|ctx| -> Result<(StatusCode, String, String), String> {
-        let routes: Rc<RefCell<Vec<Route>>> = Rc::new(RefCell::new(Vec::new()));
-        let outcome = run_in_context(&ctx, &env, &routes, &sources, request);
-        // Break the reference cycle (global `base` -> route
-        // registrar closure -> routes -> handler functions) so
-        // QuickJS GC can collect everything before runtime free.
+    let context = Context::full(&runtime).map_err(|e| e.to_string())?;
+    let result = context.with(|ctx| -> Result<T, String> {
+        let routes: Routes = Rc::new(RefCell::new(Vec::new()));
+        let schedules: Schedules = Rc::new(RefCell::new(Vec::new()));
+        let outcome = f(&ctx, &routes, &schedules);
         routes.borrow_mut().clear();
+        schedules.borrow_mut().clear();
         let _ = ctx.globals().set("base", Value::new_undefined(ctx.clone()));
         outcome
     });
     drop(context);
     runtime.run_gc();
     if timed_out.load(Ordering::SeqCst) {
+        return Err(format!(
+            "function execution timed out ({} ms limit)",
+            fn_timeout().as_millis()
+        ));
+    }
+    let _ = env;
+    result
+}
+
+fn eval_sources(ctx: &Ctx<'_>, sources: &[(String, String)]) -> Result<(), String> {
+    for (name, source) in sources {
+        ctx.eval::<Value, _>(source.as_str())
+            .map_err(|e| format!("{name}: {}", js_error(ctx, e)))?;
+    }
+    Ok(())
+}
+
+fn run_function(
+    state: &AppState,
+    manifest: &AppManifest,
+    request: &FnRequest,
+) -> (StatusCode, String, String) {
+    let sources = match load_sources(state, &manifest.id) {
+        Ok(s) => s,
+        Err((status, msg)) => return json_error(status, &msg),
+    };
+    if sources.is_empty() {
         return json_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            &format!(
-                "function execution timed out ({} ms limit)",
-                fn_timeout().as_millis()
-            ),
+            StatusCode::NOT_FOUND,
+            "app declares functions but has no functions/*.js files",
         );
     }
+    let env = Arc::new(FnEnv {
+        state: state.clone(),
+        manifest: manifest.clone(),
+        logs: std::sync::Mutex::new(Vec::new()),
+    });
+    let result = with_sandbox(&env, |ctx, routes, schedules| {
+        run_in_context(ctx, &env, routes, schedules, &sources, request)
+    });
     match result {
         Ok(r) => r,
+        Err(msg) if msg.contains("timed out") => json_error(StatusCode::GATEWAY_TIMEOUT, &msg),
         Err(msg) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
     }
 }
@@ -409,15 +494,13 @@ fn run_function(
 fn run_in_context<'js>(
     ctx: &Ctx<'js>,
     env: &Arc<FnEnv>,
-    routes: &Rc<RefCell<Vec<Route<'js>>>>,
+    routes: &Routes<'js>,
+    schedules: &Schedules<'js>,
     sources: &[(String, String)],
     request: &FnRequest,
 ) -> Result<(StatusCode, String, String), String> {
-    install_base(ctx, env, routes)?;
-    for (name, source) in sources {
-        ctx.eval::<Value, _>(source.as_str())
-            .map_err(|e| format!("{name}: {}", js_error(ctx, e)))?;
-    }
+    install_base(ctx, env, routes, schedules)?;
+    eval_sources(ctx, sources)?;
     let routes = routes.borrow();
     let mut path_matched = false;
     for route in routes.iter() {
@@ -576,7 +659,8 @@ fn throw<'js, T>(ctx: &Ctx<'js>, message: &str) -> rquickjs::Result<T> {
 fn install_base<'js>(
     ctx: &Ctx<'js>,
     env: &Arc<FnEnv>,
-    routes: &Rc<RefCell<Vec<Route<'js>>>>,
+    routes: &Routes<'js>,
+    schedules: &Schedules<'js>,
 ) -> Result<(), String> {
     let base = Object::new(ctx.clone()).map_err(|e| js_error(ctx, e))?;
     let set = |obj: &Object<'js>, key: &str, value: Value<'js>| -> Result<(), String> {
@@ -625,9 +709,10 @@ fn install_base<'js>(
         set(&base, "route", func(f))?;
     }
 
-    // base.log(...args) -> daemon stderr
+    // base.log(...args) -> daemon stderr + captured run log
     {
         let app_id = env.manifest.id.clone();
+        let log_env = env.clone();
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, args: rquickjs::function::Rest<Value<'js>>| {
@@ -642,11 +727,40 @@ fn install_base<'js>(
                             .unwrap_or_else(|| "undefined".into()),
                     })
                     .collect();
-                eprintln!("[fn {app_id}] {}", parts.join(" "));
+                let line = parts.join(" ");
+                eprintln!("[fn {app_id}] {line}");
+                if let Ok(mut logs) = log_env.logs.lock() {
+                    if logs.len() < 200 {
+                        logs.push(line.chars().take(2000).collect());
+                    }
+                }
             },
         )
         .map_err(|e| js_error(ctx, e))?;
         set(&base, "log", func(f))?;
+    }
+
+    // base.schedule(name, handler) — task-engine entry point.
+    // Registration only; the daemon decides when it runs (manifest
+    // `schedules` declaration or a jobs-API function job).
+    {
+        let schedules = schedules.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: String, handler: Function<'js>| -> rquickjs::Result<()> {
+                if name.is_empty() || name.len() > 100 {
+                    return throw(&ctx, "schedule handler name must be 1..=100 chars");
+                }
+                let mut schedules = schedules.borrow_mut();
+                if schedules.iter().any(|(n, _)| n == &name) {
+                    return throw(&ctx, &format!("duplicate schedule handler {name}"));
+                }
+                schedules.push((name, handler));
+                Ok(())
+            },
+        )
+        .map_err(|e| js_error(ctx, e))?;
+        set(&base, "schedule", func(f))?;
     }
 
     // base.kv.get/set/delete/keys (permission: data.kv)

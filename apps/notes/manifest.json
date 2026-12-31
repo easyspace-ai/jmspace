@@ -1,11 +1,12 @@
 {
   "id": "notes",
   "name": "笔记",
-  "version": "0.0.0",
-  "description": "Notion 类笔记，数据存底座",
+  "version": "0.1.0",
+  "description": "Markdown 笔记，自动保存，数据存底座",
   "entry": "index.html",
+  "static": true,
   "permissions": [
-    "data.kv"
+    "data.collections"
   ],
   "icon": "📝",
   "color": "#f9ab00"

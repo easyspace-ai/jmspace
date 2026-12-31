@@ -7,7 +7,8 @@
 //!
 //! Config (flags override env):
 //!   --addr <host:port>   JM_DAEMON_ADDR   default 127.0.0.1:8787
-//!   --data-dir <path>    JM_DATA_DIR      default ./jm-data
+//!   --data-dir <path>    JM_DATA_DIR      default per-user data dir
+//!                                         (see jm_contracts::default_data_dir)
 //!   --apps-dir <path>    JM_APPS_DIR      default ./apps
 //!   --allowed-hosts <a,b> JM_ALLOWED_HOSTS extra Host values to accept
 //!   --no-auth                             DISABLE auth (dev escape hatch)
@@ -23,11 +24,19 @@
 //!
 //! Capabilities: per-project KV, document collections, file storage,
 //! static app hosting (`/apps/<app_id>/` serves
-//! `<apps-dir>/<app_id>/dist/` with SPA fallback), the app
-//! registry (`GET /api/apps`, scanned from `<apps-dir>/*/manifest.json`),
-//! and JS custom routes/functions (`apps/<id>/functions/*.js` in a
+//! `<apps-dir>/<app_id>/dist/` with SPA fallback; zero-build apps
+//! declaring `"static": true` in their manifest are served from
+//! the app directory itself), the app
+//! registry (`GET /api/apps`, scanned from `<apps-dir>/*/manifest.json`;
+//! each app is served from its own origin `<app_id>.localhost:<port>`
+//! so apps cannot read each other's injected token/storage, and
+//! user/AI apps only get the permissions the user approved —
+//! see install.rs),
+//! AI-generated apps (master-only generate/preview/install
+//! into `<data-dir>/apps/`, see appgen.rs), JS custom routes/functions (`apps/<id>/functions/*.js` in a
 //! QuickJS sandbox, mounted at `/api/projects/<project>/fn/<path>`;
-//! see functions.rs).
+//! see functions.rs), and the task engine (cron/interval scheduled
+//! function + crawl jobs with run history; see tasks.rs).
 //!
 //! Auth (on by default): a master token is generated on first start
 //! and stored at `<data-dir>/master-token` (0600). Each app gets a
@@ -45,7 +54,10 @@
 //! Data isolation: one SQLite file per project under
 //! `<data-dir>/projects/<project>.db`.
 
+mod appgen;
 mod functions;
+mod install;
+mod tasks;
 
 use axum::{
     Json, Router,
@@ -57,7 +69,8 @@ use axum::{
     routing::{get, post},
 };
 use jm_contracts::{
-    AiChatRequest, AiChatResponse, AiStatusResponse, ApiError, AppInfo, AppManifest,
+    AiChatRequest, AiChatResponse, AiConfigRequest, AiConfigResponse, AiStatusResponse, ApiError,
+    AppInfo, AppManifest,
     AppRegistryResponse, CollectionListResponse, DocumentResponse, FileResponse, FileUploadRequest,
     HealthResponse, KvEntry, KvListResponse, KvPutRequest, PROTOCOL_VERSION, normalize_permission,
     permission_granted, valid_project_id,
@@ -74,14 +87,18 @@ pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
     pub(crate) apps_dir: PathBuf,
     /// Open per-project connections, created on first use.
-    dbs: Arc<Mutex<HashMap<String, Connection>>>,
+    pub(crate) dbs: Arc<Mutex<HashMap<String, Connection>>>,
     pub(crate) auth: Arc<AuthConfig>,
     /// Registry cache: (scanned_at, apps). Manifests change rarely;
     /// a 1s TTL keeps auth checks off the filesystem hot path.
-    registry: Arc<Mutex<Option<(std::time::Instant, Vec<AppManifest>)>>>,
+    pub(crate) registry: Arc<Mutex<Option<(std::time::Instant, Vec<AppManifest>)>>>,
     /// Function source cache: path -> (mtime, len, source). Edits
     /// change mtime/len and are picked up on the next request.
     pub(crate) fn_cache: Arc<Mutex<HashMap<PathBuf, (std::time::SystemTime, u64, String)>>>,
+    /// Task-engine store (`<data-dir>/system.db`): jobs + runs.
+    pub(crate) system_db: Arc<Mutex<Connection>>,
+    /// Job ids currently executing (a job never overlaps itself).
+    pub(crate) running_jobs: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 pub(crate) struct AuthConfig {
@@ -221,7 +238,7 @@ fn sha256_hex(input: &[u8]) -> String {
     h.iter().map(|v| format!("{v:08x}")).collect()
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     #[cfg(unix)]
     {
@@ -294,7 +311,14 @@ fn token_eq(a: &str, b: &str) -> bool {
 }
 
 /// Scan `<apps-dir>/*/manifest.json`. Invalid manifests are skipped.
-fn scan_manifests(apps_dir: &std::path::Path) -> Vec<AppManifest> {
+pub(crate) fn scan_manifests(apps_dir: &std::path::Path) -> Vec<AppManifest> {
+    scan_manifests_as(apps_dir, "")
+}
+
+/// Like `scan_manifests`, but stamps where the app lives: the repo
+/// apps dir is always "builtin" (a package cannot claim otherwise),
+/// the user area is "user" unless the manifest says "ai".
+pub(crate) fn scan_manifests_as(apps_dir: &std::path::Path, source: &str) -> Vec<AppManifest> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(apps_dir) else {
         return out;
@@ -304,8 +328,13 @@ fn scan_manifests(apps_dir: &std::path::Path) -> Vec<AppManifest> {
         let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
             continue;
         };
-        if let Ok(m) = serde_json::from_str::<AppManifest>(&raw) {
+        if let Ok(mut m) = serde_json::from_str::<AppManifest>(&raw) {
             if valid_project_id(&m.id) {
+                if source == "builtin" {
+                    m.source = "builtin".to_string();
+                } else if !source.is_empty() && m.source != "ai" && m.source != "user" {
+                    m.source = source.to_string();
+                }
                 out.push(m);
             }
         }
@@ -322,58 +351,264 @@ impl AppState {
                 return apps.clone();
             }
         }
-        let apps = scan_manifests(&self.apps_dir);
+        // Builtin apps (repo apps dir) + user/AI apps (data dir).
+        // Builtin wins on id collision: a generated app can never
+        // shadow a shipped one (install also refuses collisions).
+        let mut apps = scan_manifests_as(&self.apps_dir, "builtin");
+        for m in scan_manifests_as(&appgen::user_apps_dir(self), "user") {
+            if !apps.iter().any(|a| a.id == m.id) {
+                apps.push(m);
+            }
+        }
+        apps.sort_by(|a, b| a.id.cmp(&b.id));
         *cache = Some((std::time::Instant::now(), apps.clone()));
         apps
     }
 }
 
-async fn app_registry(State(state): State<AppState>) -> Json<AppRegistryResponse> {
+/// Declared permissions, normalized + deduped, manifest order kept.
+pub(crate) fn declared_permissions(m: &AppManifest) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in &m.permissions {
+        let p = normalize_permission(p);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Permissions the user has approved for this app. Builtin apps
+/// ship with the base and are implicitly approved; user/AI apps
+/// only get what an approval record (system.db) grants, intersected
+/// with what the current manifest declares — so a new version
+/// adding permissions stays denied for the additions until the
+/// user re-approves, while previously approved ones keep working.
+pub(crate) fn approved_permissions(state: &AppState, m: &AppManifest) -> Vec<String> {
+    let declared = declared_permissions(m);
+    if m.source == "builtin" || m.source.is_empty() {
+        return declared;
+    }
+    let stored: Option<String> = {
+        let db = state.system_db.lock().expect("system db");
+        db.query_row(
+            "SELECT permissions FROM app_approvals WHERE app_id = ?1",
+            [&m.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+    let Some(stored) = stored else {
+        return Vec::new();
+    };
+    let approved: Vec<String> = serde_json::from_str(&stored).unwrap_or_default();
+    declared
+        .into_iter()
+        .filter(|p| approved.contains(p))
+        .collect()
+}
+
+pub(crate) fn record_approval(state: &AppState, app_id: &str, permissions: &[String]) {
+    let db = state.system_db.lock().expect("system db");
+    let _ = db.execute(
+        "INSERT INTO app_approvals (app_id, permissions, approved_at)
+         VALUES (?1, ?2, unixepoch())
+         ON CONFLICT(app_id) DO UPDATE SET permissions = ?2, approved_at = unixepoch()",
+        rusqlite::params![
+            app_id,
+            serde_json::to_string(permissions).unwrap_or_else(|_| "[]".into())
+        ],
+    );
+}
+
+pub(crate) fn clear_approval(state: &AppState, app_id: &str) {
+    let db = state.system_db.lock().expect("system db");
+    let _ = db.execute("DELETE FROM app_approvals WHERE app_id = ?1", [app_id]);
+}
+
+pub(crate) fn invalidate_registry(state: &AppState) {
+    *state.registry.lock().expect("registry mutex") = None;
+}
+
+impl AppState {
+    /// Manifests with permissions narrowed to the approved set.
+    /// Every auth/permission re-check uses these, and the
+    /// capability token is derived from them, so approval changes
+    /// rotate the token.
+    pub(crate) fn effective_manifests(&self) -> Vec<AppManifest> {
+        self.manifests()
+            .into_iter()
+            .map(|mut m| {
+                m.permissions = approved_permissions(self, &m);
+                m
+            })
+            .collect()
+    }
+}
+
+/// Registry entry for one app, with approval state and its
+/// per-app origin URL (derived from the request Host so the port
+/// and any allowed custom domain carry over).
+pub(crate) fn app_info(state: &AppState, m: &AppManifest, headers: &HeaderMap) -> AppInfo {
+    let declared = declared_permissions(m);
+    let approved = approved_permissions(state, m);
+    let pending: Vec<String> = declared
+        .iter()
+        .filter(|p| !approved.contains(p))
+        .cloned()
+        .collect();
+    let approval_state = if pending.is_empty() {
+        "approved"
+    } else if approved.is_empty() {
+        "pending"
+    } else {
+        "partial"
+    };
+    AppInfo {
+        entry_url: app_origin_url(&m.id, headers),
+        built: app_web_root(state, &m.id).is_some(),
+        id: m.id.clone(),
+        name: m.name.clone(),
+        version: m.version.clone(),
+        description: m.description.clone(),
+        entry: m.entry.clone(),
+        permissions: declared,
+        icon: m.icon.clone(),
+        color: m.color.clone(),
+        source: if m.source.is_empty() {
+            "builtin".to_string()
+        } else {
+            m.source.clone()
+        },
+        fetch_hosts: m.fetch_hosts.clone(),
+        approved_permissions: approved,
+        pending_permissions: pending,
+        approval_state: approval_state.to_string(),
+    }
+}
+
+async fn app_registry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<AppRegistryResponse> {
     let apps = state
         .manifests()
-        .into_iter()
-        .map(|m| {
-            let built = state
-                .apps_dir
-                .join(&m.id)
-                .join("dist")
-                .join("index.html")
-                .is_file();
-            AppInfo {
-                entry_url: format!("/apps/{}/", m.id),
-                built,
-                id: m.id,
-                name: m.name,
-                version: m.version,
-                description: m.description,
-                entry: m.entry,
-                permissions: m
-                    .permissions
-                    .iter()
-                    .map(|p| normalize_permission(p))
-                    .collect(),
-                icon: m.icon,
-                color: m.color,
-            }
-        })
+        .iter()
+        .map(|m| app_info(&state, m, &headers))
         .collect();
     Json(AppRegistryResponse { apps })
 }
 
 /// Host validation against DNS rebinding: only loopback names or
 /// explicitly allowed hosts may talk to the daemon.
+/// Split a Host header into (lowercase name, port if present).
+pub(crate) fn parse_host(headers: &HeaderMap) -> Option<(String, Option<u16>)> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok())?;
+    if let Some(rest) = host.strip_prefix('[') {
+        // [::1]:8787
+        let (name, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return Some((name.to_ascii_lowercase(), port));
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => {
+            Some((name.to_ascii_lowercase(), port.parse().ok()))
+        }
+        _ => Some((host.to_ascii_lowercase(), None)),
+    }
+}
+
+/// The app label of a per-app origin host: `bitable.localhost`
+/// (or `bitable.<allowed-domain>`) -> Some("bitable"). Chromium
+/// resolves *.localhost to loopback itself (verified in CEF), so
+/// no DNS or hosts-file setup is needed locally; a server
+/// deployment needs wildcard DNS for its domain.
+pub(crate) fn app_host_label(name: &str, allowed: &[String]) -> Option<String> {
+    let label = name
+        .strip_suffix(".localhost")
+        .map(str::to_string)
+        .or_else(|| {
+            allowed.iter().find_map(|domain| {
+                name.strip_suffix(&format!(".{domain}"))
+                    .map(str::to_string)
+            })
+        })?;
+    if !label.contains('.') && valid_project_id(&label) {
+        Some(label)
+    } else {
+        None
+    }
+}
+
+/// Absolute origin URL for one app, based on how the caller
+/// reached the daemon (loopback -> `<app>.localhost`, custom
+/// allowed domain -> `<app>.<domain>`).
+pub(crate) fn app_origin_url(app: &str, headers: &HeaderMap) -> String {
+    let (name, port) = parse_host(headers).unwrap_or_else(|| ("127.0.0.1".into(), Some(8787)));
+    let base = if name == "127.0.0.1" || name == "::1" || name == "localhost" {
+        "localhost".to_string()
+    } else if let Some(label) = name.strip_suffix(".localhost") {
+        let _ = label;
+        "localhost".to_string()
+    } else {
+        // Strip an existing app label so entry URLs are stable no
+        // matter which app origin the registry was fetched from.
+        match name.split_once('.') {
+            Some((_, rest)) if rest.contains('.') => rest.to_string(),
+            _ => name.clone(),
+        }
+    };
+    match port {
+        Some(port) => format!("http://{app}.{base}:{port}/"),
+        None => format!("http://{app}.{base}/"),
+    }
+}
+
 fn host_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let Some((name, _)) = parse_host(headers) else {
         return false;
     };
-    let name = host
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(host)
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
     matches!(name.as_str(), "127.0.0.1" | "localhost" | "::1")
+        || name.ends_with(".localhost")
         || allowed.iter().any(|a| a.eq_ignore_ascii_case(&name))
+        || app_host_label(&name, allowed).is_some()
+}
+
+/// Per-app origin routing: on `<app>.localhost:<port>` every
+/// non-API path serves that app (root = its index), so the app
+/// page, its assets and its same-origin API calls all live on an
+/// origin no other app shares. API/health paths pass through to
+/// the normal routes (token auth unchanged). Draft previews get
+/// their own origin too (`<draft-id>.localhost`).
+async fn app_origin(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some((name, _)) = parse_host(req.headers()) else {
+        return next.run(req).await;
+    };
+    let Some(label) = app_host_label(&name, &state.auth.allowed_hosts) else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/") || path == "/health" {
+        return next.run(req).await;
+    }
+    if label.starts_with("draft-") {
+        return match appgen::preview(State(state), Path(label)).await {
+            Ok(resp) => resp,
+            Err(e) => e.into_response(),
+        };
+    }
+    // Tolerate the old mount prefix inside the app origin (built
+    // frontends may reference /apps/<id>/assets/...).
+    let rest = path
+        .strip_prefix(&format!("/apps/{label}/"))
+        .map(|r| format!("/{r}"))
+        .unwrap_or(path);
+    match serve_app_file(&state, &label, &rest) {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn host_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -402,7 +637,7 @@ pub(crate) fn request_token(req: &Request) -> Option<String> {
 }
 
 /// Auth + permission re-check for the data API. Path shape:
-/// /api/projects/{project}/(kv|collections|files)/...
+/// /api/projects/{project}/(kv|collections|files|jobs)/...
 async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if !state.auth.enabled {
         return next.run(req).await;
@@ -419,6 +654,7 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
                 "kv" => "data.kv",
                 "collections" => "data.collections",
                 "files" => "files",
+                "jobs" => "tasks",
                 _ => return err(StatusCode::NOT_FOUND, "not found").into_response(),
             };
             (*project, required)
@@ -432,8 +668,10 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
         return next.run(req).await;
     }
     // App token: must belong to the app whose id == project, and the
-    // manifest must declare the required permission.
-    let manifests = state.manifests();
+    // manifest must declare the required permission. Draft (preview)
+    // manifests count for auth but are not in the registry.
+    let mut manifests = state.effective_manifests();
+    manifests.extend(appgen::draft_manifests(&state));
     for m in &manifests {
         if token_eq(&token, &app_token(&state.auth.master_token, m)) {
             if m.id != project {
@@ -467,7 +705,9 @@ pub(crate) fn authenticate(state: &AppState, token: &str) -> Caller {
     if token_eq(token, &state.auth.master_token) {
         return Caller::Master;
     }
-    for m in state.manifests() {
+    let mut manifests = state.effective_manifests();
+    manifests.extend(appgen::draft_manifests(state));
+    for m in manifests {
         if token_eq(token, &app_token(&state.auth.master_token, &m)) {
             return Caller::App(m);
         }
@@ -610,7 +850,99 @@ async fn ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> {
     }
 }
 
-pub(crate) const AI_NOT_CONFIGURED: &str = "AI 网关尚未配置模型：请在 daemon 数据目录的 ai.json 填写 \
+fn ai_env_override() -> bool {
+    env_first(&["JM_AI_BASE_URL", "AI_BASE_URL"]).is_some()
+        || env_first(&["JM_AI_MODEL", "AI_MODEL"]).is_some()
+        || env_first(&["JM_AI_API_KEY", "AI_API_KEY"]).is_some()
+}
+
+/// Raw `<data-dir>/ai.json` fields (no env merge), for the
+/// settings form prefill. The key itself is never returned.
+fn read_ai_file(data_dir: &std::path::Path) -> (String, String, String, u64) {
+    let mut timeout_secs: u64 = 60;
+    let Ok(raw) = std::fs::read_to_string(data_dir.join("ai.json")) else {
+        return (String::new(), String::new(), String::new(), timeout_secs);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (String::new(), String::new(), String::new(), timeout_secs);
+    };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    if let Some(t) = v.get("timeout_secs").and_then(|x| x.as_u64()) {
+        timeout_secs = t;
+    }
+    (get("base_url"), get("model"), get("api_key"), timeout_secs)
+}
+
+fn ai_config_response(data_dir: &std::path::Path) -> AiConfigResponse {
+    let (base_url, model, api_key, _) = read_ai_file(data_dir);
+    AiConfigResponse {
+        configured: load_ai_config(data_dir).is_some(),
+        base_url,
+        model,
+        has_api_key: !api_key.is_empty(),
+        env_override: ai_env_override(),
+    }
+}
+
+/// `GET /api/ai/config` (master only): settings-form prefill.
+async fn ai_config_get(State(state): State<AppState>) -> Json<AiConfigResponse> {
+    Json(ai_config_response(&state.data_dir))
+}
+
+/// `POST /api/ai/config` (master only): write `<data-dir>/ai.json`
+/// (0600 on Unix). Empty api_key keeps the previously saved key.
+/// Takes effect on the next request (config is read per request).
+async fn ai_config_post(
+    State(state): State<AppState>,
+    Json(req): Json<AiConfigRequest>,
+) -> Result<Json<AiConfigResponse>, (StatusCode, Json<ApiError>)> {
+    let base_url = req.base_url.trim().trim_end_matches('/').to_string();
+    let model = req.model.trim().to_string();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "base_url 须以 http:// 或 https:// 开头（如 http://127.0.0.1:11434/v1）",
+        ));
+    }
+    if model.is_empty() || model.len() > 200 {
+        return Err(err(StatusCode::BAD_REQUEST, "model 不能为空"));
+    }
+    let (_, _, old_key, timeout_secs) = read_ai_file(&state.data_dir);
+    let api_key = if req.api_key.trim().is_empty() {
+        old_key
+    } else {
+        req.api_key.trim().to_string()
+    };
+    let body = serde_json::json!({
+        "base_url": base_url,
+        "model": model,
+        "api_key": api_key,
+        "timeout_secs": timeout_secs,
+    });
+    let _ = std::fs::create_dir_all(&state.data_dir);
+    let path = state.data_dir.join("ai.json");
+    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("写入 ai.json 失败：{e}"),
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(Json(ai_config_response(&state.data_dir)))
+}
+
+pub(crate) const AI_NOT_CONFIGURED: &str = "AI 网关尚未配置模型：请在启动器「设置」里填写模型，或在 daemon 数据目录的 ai.json 填写 \
     base_url/model/api_key，或设置环境变量 JM_AI_BASE_URL/JM_AI_MODEL/JM_AI_API_KEY 后重试\
     （支持 OpenAI 兼容接口与本地 Ollama，如 http://127.0.0.1:11434/v1）";
 
@@ -1124,18 +1456,63 @@ async fn file_get(
 // Static app hosting: /apps/<app_id>/... -> <apps-dir>/<app_id>/dist/...
 // ---------------------------------------------------------------------------
 
+fn redirect_to_app_origin(app: &str, rest: &str, headers: &HeaderMap) -> Response {
+    let base = app_origin_url(app, headers);
+    let location = format!("{}{}", base, rest.trim_start_matches('/'));
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .expect("response")
+}
+
+/// Legacy shared-origin mount: never serve (and never inject a
+/// token) here — bounce to the app's own origin.
 async fn app_static(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((app, rest)): Path<(String, String)>,
-) -> Result<Response, (StatusCode, Json<ApiError>)> {
-    serve_app_file(&state, &app, &rest)
+) -> Response {
+    let _ = state;
+    redirect_to_app_origin(&app, &rest, &headers)
 }
 
 async fn app_root(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(app): Path<String>,
-) -> Result<Response, (StatusCode, Json<ApiError>)> {
-    serve_app_file(&state, &app, "")
+) -> Response {
+    let _ = state;
+    redirect_to_app_origin(&app, "", &headers)
+}
+
+/// Legacy preview mount: bounce to the draft's own origin.
+async fn preview_redirect(
+    headers: HeaderMap,
+    Path(draft_id): Path<String>,
+) -> Response {
+    redirect_to_app_origin(&draft_id, "", &headers)
+}
+
+/// Web root for an app: `dist/` when built; for zero-build apps
+/// (manifest `"static": true`) the app directory itself. None =
+/// not built / not servable. Registry `built` uses the same rule.
+fn app_web_root(state: &AppState, app: &str) -> Option<PathBuf> {
+    let is_static = state
+        .manifests()
+        .into_iter()
+        .any(|m| m.id == app && m.static_app);
+    for base in [&state.apps_dir, &appgen::user_apps_dir(state)] {
+        let app_dir = base.join(app);
+        let dist = app_dir.join("dist");
+        if dist.join("index.html").is_file() {
+            return Some(dist);
+        }
+        if is_static && app_dir.join("index.html").is_file() {
+            return Some(app_dir);
+        }
+    }
+    None
 }
 
 fn serve_app_file(
@@ -1146,11 +1523,17 @@ fn serve_app_file(
     if !valid_project_id(app) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid app id"));
     }
-    let dist = state.apps_dir.join(app).join("dist");
+    let rel = rest.trim_start_matches('/');
+    // Never serve the manifest or backend function sources, even
+    // for static apps whose web root is the app directory.
+    if rel == "manifest.json" || rel == "functions" || rel.starts_with("functions/") {
+        return Err(err(StatusCode::NOT_FOUND, "not found"));
+    }
+    let dist = app_web_root(state, app)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "app not built (missing dist/)"))?;
     let dist_canon = dist
         .canonicalize()
         .map_err(|_| err(StatusCode::NOT_FOUND, "app not built (missing dist/)"))?;
-    let rel = rest.trim_start_matches('/');
     let candidate = if rel.is_empty() {
         dist_canon.join("index.html")
     } else {
@@ -1167,13 +1550,13 @@ fn serve_app_file(
     // frontend can call the data API. Only index.html gets it; the
     // token is bound to this app id + manifest permissions.
     if state.auth.enabled && file.file_name().and_then(|n| n.to_str()) == Some("index.html") {
-        if let Some(m) = state.manifests().into_iter().find(|m| m.id == app) {
+        if let Some(m) = state
+            .effective_manifests()
+            .into_iter()
+            .find(|m| m.id == app)
+        {
             let token = app_token(&state.auth.master_token, &m);
-            let perms: Vec<String> = m
-                .permissions
-                .iter()
-                .map(|p| normalize_permission(p))
-                .collect();
+            let perms: Vec<String> = m.permissions.clone();
             let inject = format!(
                 "<script>window.__JM_APP__={{appId:{:?},project:{:?},token:{:?},permissions:{:?}}};</script>",
                 m.id, m.id, token, perms
@@ -1197,11 +1580,19 @@ fn serve_app_file(
         Some("woff") => "font/woff".to_string(),
         _ => mime,
     };
-    Ok(Response::builder()
+    let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from(bytes))
-        .expect("response"))
+        .header(header::CACHE_CONTROL, "no-cache");
+    // AI-generated apps run under a restrictive CSP (no external
+    // loads, same-origin connect only) — see appgen.rs trust model.
+    let is_ai = state
+        .manifests()
+        .into_iter()
+        .any(|m| m.id == app && m.source == "ai");
+    if is_ai {
+        builder = builder.header("content-security-policy", appgen::AI_APP_CSP);
+    }
+    Ok(builder.body(Body::from(bytes)).expect("response"))
 }
 
 struct Config {
@@ -1215,7 +1606,7 @@ struct Config {
 fn config() -> Config {
     let mut cfg = Config {
         addr: std::env::var("JM_DAEMON_ADDR").unwrap_or_else(|_| "127.0.0.1:8787".into()),
-        data_dir: PathBuf::from(std::env::var("JM_DATA_DIR").unwrap_or_else(|_| "jm-data".into())),
+        data_dir: jm_contracts::default_data_dir(),
         apps_dir: PathBuf::from(std::env::var("JM_APPS_DIR").unwrap_or_else(|_| "apps".into())),
         allowed_hosts: std::env::var("JM_ALLOWED_HOSTS")
             .map(|v| {
@@ -1304,7 +1695,15 @@ async fn main() {
         }),
         registry: Arc::new(Mutex::new(None)),
         fn_cache: Arc::new(Mutex::new(HashMap::new())),
+        system_db: Arc::new(Mutex::new(tasks::init_system_db(&cfg.data_dir))),
+        running_jobs: Arc::new(Mutex::new(std::collections::HashSet::new())),
     };
+    // Task engine: recover from downtime/crash (missed runs are
+    // skipped, never replayed), sync manifest schedules, then run
+    // the 1s scheduler loop alongside the HTTP server.
+    tasks::recover(&state);
+    tasks::sync_manifest_jobs(&state);
+    tokio::spawn(tasks::scheduler_loop(state.clone()));
     let data = Router::new()
         .route("/api/projects/{project}/kv", get(kv_list))
         .route(
@@ -1321,6 +1720,22 @@ async fn main() {
         )
         .route("/api/projects/{project}/files", post(file_upload))
         .route("/api/projects/{project}/files/{id}", get(file_get))
+        .route(
+            "/api/projects/{project}/jobs",
+            get(tasks::jobs_list).post(tasks::jobs_create),
+        )
+        .route(
+            "/api/projects/{project}/jobs/{id}",
+            get(tasks::jobs_get).delete(tasks::jobs_delete),
+        )
+        .route(
+            "/api/projects/{project}/jobs/{id}/run",
+            post(tasks::jobs_run),
+        )
+        .route(
+            "/api/projects/{project}/jobs/{id}/runs",
+            get(tasks::jobs_runs),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             data_auth,
@@ -1338,15 +1753,41 @@ async fn main() {
         .route("/api/ai/status", get(ai_status))
         .route("/api/ai/chat", post(ai_chat))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), ai_auth));
+    let appgen_routes = Router::new()
+        .route("/api/apps/generate", post(appgen::generate))
+        .route("/api/apps/drafts/{draft_id}/install", post(appgen::install))
+        .route(
+            "/api/apps/drafts/{draft_id}",
+            axum::routing::delete(appgen::discard),
+        )
+        .route("/api/apps/{app_id}/rollback", post(appgen::rollback))
+        .route("/api/apps/import", post(install::import_app))
+        .route("/api/apps/{app_id}/approve", post(install::approve_app))
+        .route(
+            "/api/apps/{app_id}/uninstall",
+            post(install::uninstall_app),
+        )
+        .route("/api/ai/config", get(ai_config_get).post(ai_config_post))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            appgen::master_auth,
+        ));
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/apps", get(app_registry))
+        .merge(appgen_routes)
+        .route("/apps-preview/{draft_id}", get(preview_redirect))
+        .route("/apps-preview/{draft_id}/", get(preview_redirect))
         .merge(data)
         .merge(functions)
         .merge(ai)
         .route("/apps/{app}", get(app_root))
         .route("/apps/{app}/", get(app_root))
         .route("/apps/{app}/{*rest}", get(app_static))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            app_origin,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             host_guard,
@@ -1403,7 +1844,22 @@ mod tests {
             icon: String::new(),
             color: String::new(),
             fetch_hosts: Vec::new(),
+            schedules: Vec::new(),
+            static_app: false,
+            source: String::new(),
         }
+    }
+
+    #[test]
+    fn static_manifest_flag_parses() {
+        let m: AppManifest = serde_json::from_str(
+            r#"{"id":"notes","name":"笔记","static":true,"permissions":["data.collections"]}"#,
+        )
+        .expect("manifest");
+        assert!(m.static_app);
+        let m: AppManifest =
+            serde_json::from_str(r#"{"id":"bitable","name":"多维表格"}"#).expect("manifest");
+        assert!(!m.static_app);
     }
 
     #[test]

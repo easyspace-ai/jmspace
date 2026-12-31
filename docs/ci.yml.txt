@@ -3,26 +3,27 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
-    name: build (${{ matrix.os }})
+    name: build+package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-14        # Apple Silicon (ARM64)
-            cef_dir: $HOME/.local/share/cef
           - os: windows-latest  # Windows x64
-            cef_dir: $HOME/.local/share/cef
           - os: ubuntu-latest   # Linux x64 (dev verification)
-            cef_dir: $HOME/.local/share/cef
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install bun (bitable frontend build)
+        uses: oven-sh/setup-bun@v2
 
       - name: Cache cargo + CEF
         uses: actions/cache@v4
@@ -53,32 +54,50 @@ jobs:
             cargo run --manifest-path /tmp/cef-rs/Cargo.toml \
               -p export-cef-dir -- --force "$HOME/.local/share/cef"
           fi
+          if [ ! -d /tmp/cef-rs ]; then
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs
+          fi
 
-      - name: Build
+      - name: Build + test
         shell: bash
-        env:
-          CEF_PATH: ${{ matrix.cef_dir }}
         run: |
           export CEF_PATH="$HOME/.local/share/cef"
           cargo build --workspace --release
           cargo test --workspace --release
 
-      - name: Bundle (macOS .app / Windows dir / Linux dir)
+      # Package into an installable artifact per platform:
+      # macOS .app (+dmg), Windows zip, Linux tar.gz. Each package
+      # contains shell + jm-daemon + built-in apps + CEF runtime.
+      - name: Package (macOS .app + dmg)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           export CEF_PATH="$HOME/.local/share/cef"
-          if [ ! -d /tmp/cef-rs ]; then
-            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs
-          fi
-          cargo run --release --manifest-path /tmp/cef-rs/Cargo.toml \
-            --bin bundle-cef-app -- base-shell -o target/bundle --release || \
-          cargo run --release --manifest-path /tmp/cef-rs/Cargo.toml \
-            --bin bundle-cef-app -- base-shell -o target/bundle
-          ls -la target/bundle
+          export CEF_RS_DIR=/tmp/cef-rs
+          SKIP_BUILD=1 bash scripts/package-macos.sh --dmg
 
-      - name: Upload bundle
+      - name: Package (Windows zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CEF_PATH = "$env:USERPROFILE\.local\share\cef"
+          $env:CEF_RS_DIR = "C:\tmp\cef-rs"
+          if (-not (Test-Path $env:CEF_RS_DIR)) {
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git $env:CEF_RS_DIR
+          }
+          $env:SKIP_BUILD = "1"
+          pwsh scripts/package-windows.ps1
+
+      - name: Package (Linux tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export CEF_PATH="$HOME/.local/share/cef"
+          SKIP_BUILD=1 bash scripts/package.sh
+
+      - name: Upload package
         uses: actions/upload-artifact@v4
         with:
           name: jmspace-${{ matrix.os }}
-          path: target/bundle
-          if-no-files-found: warn
+          path: dist-package/
+          if-no-files-found: error

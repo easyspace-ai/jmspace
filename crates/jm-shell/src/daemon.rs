@@ -54,6 +54,13 @@ fn child_slot() -> &'static Mutex<Option<Child>> {
     CHILD.get_or_init(|| Mutex::new(None))
 }
 
+/// Local data directory: `JM_DATA_DIR` or the platform per-user
+/// default (same resolution as the daemon's own default, so the
+/// shell and a spawned daemon always agree).
+pub fn data_dir() -> PathBuf {
+    jm_contracts::default_data_dir()
+}
+
 pub fn origin() -> String {
     std::env::var("JM_DAEMON_URL")
         .unwrap_or_else(|_| DEFAULT_ORIGIN.to_string())
@@ -68,15 +75,11 @@ pub fn http_get(origin: &str, path: &str) -> Option<String> {
         .or_else(|| origin.strip_prefix("https://"))?
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(authority).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .ok()?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
-    );
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw).ok()?;
@@ -85,7 +88,10 @@ pub fn http_get(origin: &str, path: &str) -> Option<String> {
         return None;
     }
     // axum/hyper may use chunked encoding; decode if so.
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         return Some(dechunk(body));
     }
     Some(body.to_string())
@@ -112,6 +118,19 @@ pub fn http_post_json_timeout(
     json_body: &str,
     timeout_secs: u64,
 ) -> Option<(u16, String)> {
+    http_request_json("POST", origin, path, token, json_body, timeout_secs)
+}
+
+/// Minimal HTTP/1.1 request with a bearer token + JSON body;
+/// returns (status, body). Shell-side only (master token).
+pub fn http_request_json(
+    method: &str,
+    origin: &str,
+    path: &str,
+    token: &str,
+    json_body: &str,
+    timeout_secs: u64,
+) -> Option<(u16, String)> {
     let authority = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))?
@@ -124,7 +143,7 @@ pub fn http_post_json_timeout(
         .set_write_timeout(Some(Duration::from_secs(timeout_secs)))
         .ok()?;
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
          Content-Type: application/json\r\nAuthorization: Bearer {token}\r\n\
          Content-Length: {}\r\n\r\n{json_body}",
         json_body.len()
@@ -134,7 +153,10 @@ pub fn http_post_json_timeout(
     stream.read_to_string(&mut raw).ok()?;
     let (head, body) = raw.split_once("\r\n\r\n")?;
     let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         dechunk(body)
     } else {
         body.to_string()
@@ -157,14 +179,9 @@ pub fn master_token() -> Option<String> {
     if std::env::var_os("JM_DAEMON_URL").is_some() {
         return None; // remote daemon: token file is not ours to read
     }
-    let data_dir = std::env::var("JM_DATA_DIR").unwrap_or_else(|_| "jm-data".into());
-    let raw = std::fs::read_to_string(PathBuf::from(data_dir).join("master-token")).ok()?;
+    let raw = std::fs::read_to_string(data_dir().join("master-token")).ok()?;
     let token = raw.trim().to_string();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
+    if token.is_empty() { None } else { Some(token) }
 }
 
 fn dechunk(body: &str) -> String {
@@ -261,11 +278,26 @@ fn find_daemon_binary() -> Option<PathBuf> {
     None
 }
 
-/// Apps dir for a spawned daemon: env, ./apps, or an ancestor of the
-/// shell binary / cwd that contains apps/ (workspace root in dev).
-fn find_apps_dir() -> PathBuf {
+/// Apps dir for a spawned daemon: env, packaged layout next to the
+/// shell binary (install dir `apps/`, macOS bundle
+/// `Contents/Resources/apps`), ./apps, or an ancestor of the shell
+/// binary / cwd that contains apps/ (workspace root in dev).
+pub fn find_apps_dir() -> PathBuf {
     if let Ok(p) = std::env::var("JM_APPS_DIR") {
         return PathBuf::from(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [
+                dir.join("apps"),
+                dir.join("../Resources/apps"),
+                dir.join("../apps"),
+            ] {
+                if cand.is_dir() {
+                    return cand;
+                }
+            }
+        }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
@@ -314,13 +346,22 @@ pub fn ensure_daemon() {
         set_status(
             "failed",
             &origin,
-            "找不到 jm-daemon 二进制：请先 cargo build --workspace，或设置 JM_DAEMON_BIN"
-                .into(),
+            "找不到 jm-daemon 二进制：请先 cargo build --workspace，或设置 JM_DAEMON_BIN".into(),
         );
         return;
     };
     let apps_dir = find_apps_dir();
-    let data_dir = std::env::var("JM_DATA_DIR").unwrap_or_else(|_| "jm-data".into());
+    let data_dir = data_dir();
+    // First run: create the data directory up front so a failure
+    // here is reported plainly instead of as a daemon timeout.
+    if let Err(e) = std::fs::create_dir_all(&data_dir) {
+        set_status(
+            "failed",
+            &origin,
+            format!("无法创建数据目录 {}：{e}", data_dir.display()),
+        );
+        return;
+    }
     let addr = origin
         .strip_prefix("http://")
         .unwrap_or("127.0.0.1:8787")
@@ -332,7 +373,7 @@ pub fn ensure_daemon() {
             "--apps-dir",
             &apps_dir.to_string_lossy(),
             "--data-dir",
-            &data_dir,
+            &data_dir.to_string_lossy(),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -343,11 +384,7 @@ pub fn ensure_daemon() {
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 if health_ok(&origin) {
-                    set_status(
-                        "spawned",
-                        &origin,
-                        format!("daemon 已由外壳拉起 {origin}"),
-                    );
+                    set_status("spawned", &origin, format!("daemon 已由外壳拉起 {origin}"));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(150));
@@ -355,7 +392,10 @@ pub fn ensure_daemon() {
             set_status(
                 "failed",
                 &origin,
-                format!("daemon 已拉起但 10 秒内 /health 无响应（{}）", bin.display()),
+                format!(
+                    "daemon 已拉起但 10 秒内 /health 无响应（{}）",
+                    bin.display()
+                ),
             );
         }
         Err(e) => {
@@ -373,5 +413,91 @@ pub fn stop_spawned_daemon() {
     if let Some(mut child) = child_slot().lock().expect("daemon child").take() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+/// Master-token POST to the daemon, parsed JSON on 2xx, explicit
+/// error otherwise. Used by launcher install/approve/uninstall
+/// and the Agent app actions; the token never enters any page.
+pub fn master_post(
+    path: &str,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let Some(token) = master_token() else {
+        return Err(
+            "无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），此操作不可用"
+                .to_string(),
+        );
+    };
+    let (status, resp) =
+        http_post_json_timeout(&origin(), path, &token, &body.to_string(), timeout_secs)
+            .ok_or_else(|| "daemon 无响应".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    if (200..300).contains(&status) {
+        Ok(parsed)
+    } else {
+        let detail = parsed
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or(&resp)
+            .to_string();
+        Err(format!("{detail}（HTTP {status}）"))
+    }
+}
+
+/// Master-token GET returning parsed JSON (settings prefill).
+/// None when no master token is available (remote daemon without
+/// JM_MASTER_TOKEN) or the daemon does not answer.
+pub fn master_get(path: &str) -> Option<serde_json::Value> {
+    let token = master_token()?;
+    let (status, resp) = http_request_json("GET", &origin(), path, &token, "", 5)?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    serde_json::from_str(&resp).ok()
+}
+
+/// Settings snapshot for the launcher: version, data/apps dirs,
+/// and AI config state (never the key). Fetched by the shell so
+/// the page needs no daemon connection of its own.
+pub fn settings_json() -> serde_json::Value {
+    let apps_dir = find_apps_dir();
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "data_dir": data_dir().to_string_lossy(),
+        "apps_dir": apps_dir.to_string_lossy(),
+        "apps_dir_exists": apps_dir.is_dir(),
+        "ai": master_get("/api/ai/config"),
+    })
+}
+
+/// Per-app origin URL derived from the daemon origin:
+/// `http://127.0.0.1:8787` -> `http://<app>.localhost:8787/`.
+/// Registry `entry_url` already carries this; this is the
+/// fallback when only an app id is known.
+pub fn app_url(app: &str) -> String {
+    let origin = origin();
+    let (scheme, authority) = origin
+        .split_once("://")
+        .unwrap_or(("http", origin.as_str()));
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        _ => (authority, None),
+    };
+    let base = if matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        "localhost".to_string()
+    } else if let Some(rest) = host.strip_suffix(".localhost") {
+        let _ = rest;
+        "localhost".to_string()
+    } else {
+        match host.split_once('.') {
+            Some((_, rest)) if rest.contains('.') => rest.to_string(),
+            _ => host.to_string(),
+        }
+    };
+    match port {
+        Some(port) => format!("{scheme}://{app}.{base}:{port}/"),
+        None => format!("{scheme}://{app}.{base}/"),
     }
 }

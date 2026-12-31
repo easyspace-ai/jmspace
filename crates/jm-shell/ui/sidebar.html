@@ -88,10 +88,14 @@
       <input id="fill-value" placeholder="要填写的值">
       <button id="fill-btn">填写</button>
     </div>
+    <div class="row">
+      <input id="create-app-prompt" placeholder="描述想要的应用，如：客户管理 CRM">
+      <button id="create-app-btn">AI 创建 APP</button>
+    </div>
     <div id="result"><span class="status">打开一个网页后，用上方工具或下方指令操作当前页。试试「提取表格」。</span></div>
   </main>
   <footer>
-    <input id="instruction" placeholder="指令，如：提取表格 / 帮我把价格表抓下来">
+    <input id="instruction" placeholder="指令，如：提取表格 / 帮我做一个 CRM">
     <button id="send">发送</button>
   </footer>
 <script>
@@ -173,6 +177,36 @@
       };
     } else if (r.tool === 'instruction') {
       resultEl.innerHTML = '<span class="status">' + esc(d.message || '') + '</span>';
+    } else if (r.tool === 'app_draft') {
+      // Generated draft: preview tab already opened by the shell.
+      // Nothing is saved until 保存到启动器 is clicked.
+      resultEl.innerHTML = '<div class="ok">' + esc(d.icon || '🧩') + ' ' + esc(d.name) +
+        ' v' + esc(d.version) + (d.revise ? '（修订版）' : '') + '</div>' +
+        '<div>' + esc(d.description || '') + '</div>' +
+        '<div class="status">预览已在新标签打开，可先试用录入数据；权限：' +
+        esc((d.permissions || []).join('、')) + '。确认后保存到启动器，未确认不保存。</div>' +
+        '<div class="confirm-actions">' +
+        '<button id="draft-save" class="primary">保存到启动器</button>' +
+        '<button id="draft-discard">放弃</button></div>';
+      document.getElementById('draft-save').onclick = function () {
+        resultEl.innerHTML = '<span class="status">保存中…</span>';
+        send({ type: 'agent_install_draft', draft_id: d.draft_id });
+      };
+      document.getElementById('draft-discard').onclick = function () {
+        send({ type: 'agent_discard_draft', draft_id: d.draft_id });
+      };
+    } else if (r.tool === 'app_installed') {
+      var app = d.app || {};
+      resultEl.innerHTML = '<div class="ok">已保存「' + esc(app.name) + '」v' +
+        esc(app.version) + '</div><div class="status">已出现在启动器并打开，数据保存在底座项目 ' +
+        esc(app.id) + '，重启后仍在。想改功能时打开它说「改一下…」。</div>' +
+        (d.backup_available
+          ? '<div class="confirm-actions"><button id="app-rollback">回滚上一版</button></div>'
+          : '');
+      var rb = document.getElementById('app-rollback');
+      if (rb) rb.onclick = function () {
+        send({ type: 'agent_rollback_app', app_id: app.id });
+      };
     } else if (r.tool === 'save_to_bitable') {
       resultEl.innerHTML = '<div class="ok">已存入多维表格</div><div>「' + esc(d.title) +
         '」共 ' + d.records + ' 条记录，在启动器打开多维表格即可查看。</div>';
@@ -210,6 +244,14 @@
     if (!selector) return;
     resultEl.innerHTML = '<span class="status">执行中…</span>';
     send({ type: 'agent_tool', call: { tool: 'fill', selector: selector, value: value } });
+  };
+  document.getElementById('create-app-btn').onclick = function () {
+    var input = document.getElementById('create-app-prompt');
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    resultEl.innerHTML = '<span class="status">AI 生成中…</span>';
+    send({ type: 'agent_create_app', prompt: text });
   };
   function sendInstruction() {
     var input = document.getElementById('instruction');

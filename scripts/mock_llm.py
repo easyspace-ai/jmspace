@@ -19,8 +19,131 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 LAST = {}
 
+CRM_HTML_V1 = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>客户管理 CRM</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f0f4f9;color:#202124;padding:32px}
+  h1{font-size:24px;margin-bottom:6px}.sub{color:#5f6368;font-size:13px;margin-bottom:20px}
+  .card{background:#fff;border-radius:14px;padding:20px;box-shadow:0 1px 3px rgba(60,64,67,.15);margin-bottom:18px;max-width:860px}
+  .row{display:flex;gap:10px;flex-wrap:wrap}
+  input,select{height:38px;border:1px solid #dadce0;border-radius:9px;padding:0 12px;font-size:14px;outline:none}
+  input:focus,select:focus{border-color:#1a73e8}
+  button{height:38px;padding:0 18px;border:0;border-radius:9px;background:#1a73e8;color:#fff;font-size:14px;cursor:pointer}
+  button.del{background:#fce8e6;color:#a50e0e;height:30px;padding:0 12px;font-size:12px}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #e8eaed}
+  th{color:#5f6368;font-weight:600}
+  .empty{color:#80868b;text-align:center;padding:28px}
+  #banner{display:none;background:#fce8e6;color:#a50e0e;border-radius:9px;padding:10px 14px;margin-bottom:14px;font-size:13px}
+</style></head><body>
+<h1>🤝 客户管理 CRM</h1>
+<p class="sub">AI 生成 · 数据存底座，重启不丢</p>
+<div id="banner"></div>
+<div class="card"><div class="row">
+  <input id="cust-name" placeholder="客户姓名" style="flex:1">
+  <input id="cust-phone" placeholder="电话" style="flex:1">
+  <input id="cust-company" placeholder="公司" style="flex:1">
+  <select id="cust-status"><option>潜在</option><option>跟进中</option><option>已成交</option></select>
+  <button id="add-btn">添加客户</button>
+</div></div>
+<div class="card"><table>
+  <thead><tr><th>姓名</th><th>电话</th><th>公司</th><th>状态</th><th></th></tr></thead>
+  <tbody id="list"></tbody>
+</table><div class="empty" id="empty">暂无客户，在上方添加第一位。</div></div>
+<script>
+  var app = window.__JM_APP__ || {};
+  var API = '/api/projects/' + encodeURIComponent(app.project || 'crm') + '/collections/customers';
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = Object.assign({'content-type':'application/json'},
+      app.token ? {authorization:'Bearer ' + app.token} : {});
+    return fetch(API + path, opts).then(function(res){
+      if (!res.ok) return res.text().then(function(t){ throw new Error('底座 ' + res.status + '：' + t); });
+      return res.status === 204 ? null : res.json();
+    });
+  }
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+  function showError(e){var b=document.getElementById('banner');b.style.display='block';
+    b.textContent='⚠ '+(e&&e.message?e.message:e);}
+  var customers = [];
+  function render(){
+    var list=document.getElementById('list');
+    document.getElementById('empty').style.display=customers.length?'none':'block';
+    list.innerHTML=customers.map(function(c){
+      return '<tr><td>'+esc(c.name)+'</td><td>'+esc(c.phone)+'</td><td>'+esc(c.company)+
+        '</td><td>'+esc(c.status)+'</td><td><button class="del" data-del="'+esc(c.id)+'">删除</button></td></tr>';
+    }).join('');
+    Array.prototype.forEach.call(list.querySelectorAll('[data-del]'),function(btn){
+      btn.onclick=function(){
+        api('/'+encodeURIComponent(btn.getAttribute('data-del')),{method:'DELETE'})
+          .then(load).catch(showError);
+      };
+    });
+  }
+  function load(){
+    return api('').then(function(r){customers=r.documents||[];render();}).catch(showError);
+  }
+  document.getElementById('add-btn').onclick=function(){
+    var name=document.getElementById('cust-name').value.trim();
+    if(!name){showError(new Error('请填写客户姓名'));return;}
+    var doc={id:'cust-'+Date.now(),name:name,
+      phone:document.getElementById('cust-phone').value.trim(),
+      company:document.getElementById('cust-company').value.trim(),
+      status:document.getElementById('cust-status').value,
+      created_at:Date.now()};
+    api('',{method:'POST',body:JSON.stringify(doc)}).then(function(){
+      document.getElementById('cust-name').value='';
+      document.getElementById('cust-phone').value='';
+      document.getElementById('cust-company').value='';
+      load();
+    }).catch(showError);
+  };
+  load();
+</script></body></html>"""
+
+# v2: adds search + note field; same collection/doc shape (note optional)
+CRM_HTML_V2 = CRM_HTML_V1.replace(
+    '<div class="card"><table>',
+    '<div class="card"><div class="row"><input id="search" placeholder="搜索姓名/公司/电话" style="flex:1"></div></div>\n<div class="card"><table>',
+).replace(
+    '<th>状态</th><th></th>',
+    '<th>状态</th><th>备注</th><th></th>',
+).replace(
+    "return '<tr><td>'+esc(c.name)+'</td><td>'+esc(c.phone)+'</td><td>'+esc(c.company)+\n        '</td><td>'+esc(c.status)+'</td>",
+    "return '<tr><td>'+esc(c.name)+'</td><td>'+esc(c.phone)+'</td><td>'+esc(c.company)+\n        '</td><td>'+esc(c.status)+'</td><td>'+esc(c.note||'')+'</td>",
+).replace(
+    "  function render(){",
+    "  function render(){\n    var q=(document.getElementById('search').value||'').trim().toLowerCase();\n    var shown=customers.filter(function(c){return !q||(c.name+' '+c.company+' '+c.phone).toLowerCase().indexOf(q)>=0;});",
+).replace(
+    "list.innerHTML=customers.map(function(c){",
+    "list.innerHTML=shown.map(function(c){",
+).replace(
+    "  load();\n</script>",
+    "  document.getElementById('search').addEventListener('input',render);\n  load();\n</script>",
+)
+
+
+def crm_app_json(html):
+    return json.dumps({
+        "id": "crm", "name": "客户管理 CRM",
+        "description": "客户录入、列表与状态跟进，数据存底座",
+        "icon": "🤝", "color": "#1a73e8",
+        "permissions": ["data.collections"],
+        "html": html,
+    }, ensure_ascii=False)
+
 
 def reply_for(system: str, user: str) -> str:
+    if "APP 生成器" in system:
+        # Revise requests carry the current source; return v2 with
+        # search + note (same id/collection, old docs still render).
+        if "原应用" in user or "修订" in system:
+            return crm_app_json(CRM_HTML_V2)
+        return crm_app_json(CRM_HTML_V1)
     if "指令解析器" in system:
         if "价格表" in user or "抓下来" in user:
             return '{"tool":"extract_table"}'

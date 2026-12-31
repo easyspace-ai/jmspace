@@ -1,11 +1,12 @@
 {
   "id": "todo",
   "name": "待办",
-  "version": "0.0.0",
-  "description": "任务清单与提醒",
+  "version": "0.1.0",
+  "description": "任务清单：优先级、截止日期、筛选与统计",
   "entry": "index.html",
+  "static": true,
   "permissions": [
-    "data.kv"
+    "data.collections"
   ],
   "icon": "✅",
   "color": "#188038"

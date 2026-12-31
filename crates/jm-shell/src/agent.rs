@@ -95,6 +95,16 @@ pub fn run_instruction(text: &str) {
         confirm_or_run(call);
         return;
     }
+    // AI app creation / revision intents are deterministic too:
+    // they must never be guessed by the tool-call LLM.
+    if let Some(revise_id) = revise_intent(text) {
+        create_app(text, Some(revise_id));
+        return;
+    }
+    if is_create_app_intent(text) {
+        create_app(text, None);
+        return;
+    }
     let (tab_title, tab_url) = crate::active_tab_snapshot()
         .map(|(_, title, url, _)| (title, url))
         .unwrap_or_default();
@@ -191,9 +201,7 @@ fn llm_tool_call(text: &str, tab_title: &str, tab_url: &str) -> Result<AgentTool
                 + &jm_contracts::AGENT_SUPPORTED_INSTRUCTIONS.join("、"),
         );
     };
-    let user = format!(
-        "当前标签页：{tab_title}（{tab_url}）\n用户指令：{text}"
-    );
+    let user = format!("当前标签页：{tab_title}（{tab_url}）\n用户指令：{text}");
     let body = serde_json::json!({
         "messages": [
             {"role": "system", "content": LLM_SYSTEM_PROMPT},
@@ -541,7 +549,9 @@ fn build_base_document(
         )
     };
     let width = headers.len().max(1);
-    let field_ids: Vec<String> = (0..width).map(|i| format!("field-agent-{stamp}-{i}")).collect();
+    let field_ids: Vec<String> = (0..width)
+        .map(|i| format!("field-agent-{stamp}-{i}"))
+        .collect();
     let fields: Vec<serde_json::Value> = (0..width)
         .map(|i| {
             serde_json::json!({
@@ -620,7 +630,12 @@ fn build_base_document(
 fn save_to_bitable(title: &str, source_url: &str, rows: &[Vec<String>], text: &str) {
     let tool = "save_to_bitable";
     if rows.is_empty() && text.trim().is_empty() {
-        fail(tool, title, source_url, "没有可保存的内容，请先提取表格或文本".into());
+        fail(
+            tool,
+            title,
+            source_url,
+            "没有可保存的内容，请先提取表格或文本".into(),
+        );
         return;
     }
     let Some(token) = daemon::master_token() else {
@@ -698,11 +713,18 @@ mod tests {
         // Illegal tool, prose, and unsupported are all refused.
         assert!(parse_llm_tool_call(r#"{"tool":"run_shell","cmd":"id"}"#).is_err());
         assert!(parse_llm_tool_call("好的，我来帮你提取表格").is_err());
-        assert!(parse_llm_tool_call(
-            r#"{"tool":"unsupported","reason":"不能订票"}"#
-        )
-        .is_err());
+        assert!(parse_llm_tool_call(r#"{"tool":"unsupported","reason":"不能订票"}"#).is_err());
         assert!(parse_llm_tool_call(r##"{"tool":"fill","selector":"#a"}"##).is_err());
+    }
+
+    #[test]
+    fn create_app_intent_detection() {
+        assert!(is_create_app_intent("帮我做一个 CRM"));
+        assert!(is_create_app_intent("创建一个记账应用，能记录收支"));
+        assert!(is_create_app_intent("生成一个习惯打卡工具"));
+        assert!(!is_create_app_intent("提取表格"));
+        assert!(!is_create_app_intent("帮我把价格表抓下来"));
+        assert!(!is_create_app_intent("做一个总结"));
     }
 
     #[test]
@@ -710,5 +732,273 @@ mod tests {
         let ts = iso_now();
         assert_eq!(ts.len(), 24, "{ts}");
         assert!(ts.ends_with('Z'));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AI-generated apps: generate -> preview tab -> confirm -> install.
+// All daemon calls here carry the master token from the shell
+// process; pages never see it. Nothing is saved before the user
+// confirms in the sidebar.
+// ---------------------------------------------------------------------------
+
+/// "帮我做一个 CRM" / "创建一个记账应用" style intents.
+fn is_create_app_intent(text: &str) -> bool {
+    let t = text.trim();
+    let verb = ["做一个", "做个", "创建", "生成", "开发", "写一个", "做一款"]
+        .iter()
+        .any(|v| t.contains(v));
+    let noun = [
+        "应用",
+        "APP",
+        "app",
+        "工具",
+        "系统",
+        "CRM",
+        "crm",
+        "软件",
+        "小程序",
+        "平台",
+    ]
+    .iter()
+    .any(|n| t.contains(n));
+    verb && noun
+}
+
+/// "改一下…" while an AI app tab is active revises that app.
+/// Returns the app id when the active tab is an installed AI app.
+fn revise_intent(text: &str) -> Option<String> {
+    let t = text.trim();
+    let verb = ["改一下", "修改", "改成", "加上", "增加", "添加", "优化一下"]
+        .iter()
+        .any(|v| t.starts_with(v) || t.contains(&format!("这个应用{v}")));
+    if !verb {
+        return None;
+    }
+    let (_, _, url, _) = crate::active_tab_snapshot()?;
+    // Installed apps live on their own origin: <app_id>.localhost.
+    let authority = url.split("://").nth(1)?.split('/').next()?;
+    let app_id = authority.split('.').next()?.to_string();
+    if !authority.contains(".localhost") {
+        return None;
+    }
+    let origin = daemon::origin();
+    // Only AI apps can be revised; check the registry source.
+    daemon::fetch_registry(&origin)
+        .into_iter()
+        .find(|a| a.id == app_id && a.source == "ai")
+        .map(|a| a.id)
+}
+
+enum AppAction {
+    Draft(Result<serde_json::Value, String>),
+    Installed(Result<serde_json::Value, String>),
+    Message(Result<String, String>),
+}
+
+wrap_task! {
+    struct AppActionTask {
+        action: std::sync::Arc<Mutex<Option<AppAction>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(action) = self.action.lock().expect("app action").take() else {
+                return;
+            };
+            match action {
+                AppAction::Draft(Ok(data)) => {
+                    // Open the sandboxed preview in a new tab; the
+                    // sidebar keeps the confirm/discard buttons.
+                    if let Some(preview) = data.get("preview_url").and_then(|v| v.as_str()) {
+                        // Absolute per-draft origin URL from daemon.
+                        crate::create_tab(preview, true);
+                    }
+                    push_result(&AgentToolResult {
+                        tool: "app_draft".to_string(),
+                        ok: true,
+                        data,
+                        error: String::new(),
+                        tab_title: String::new(),
+                        tab_url: String::new(),
+                    });
+                }
+                AppAction::Installed(Ok(data)) => {
+                    crate::push_launcher_state();
+                    if let Some(entry) = data
+                        .get("app")
+                        .and_then(|a| a.get("entry_url"))
+                        .and_then(|v| v.as_str())
+                    {
+                        crate::create_tab(entry, true);
+                    }
+                    push_result(&AgentToolResult {
+                        tool: "app_installed".to_string(),
+                        ok: true,
+                        data,
+                        error: String::new(),
+                        tab_title: String::new(),
+                        tab_url: String::new(),
+                    });
+                }
+                AppAction::Message(Ok(message)) => {
+                    crate::push_launcher_state();
+                    push_result(&AgentToolResult {
+                        tool: "instruction".to_string(),
+                        ok: true,
+                        data: serde_json::json!({"message": message}),
+                        error: String::new(),
+                        tab_title: String::new(),
+                        tab_url: String::new(),
+                    });
+                }
+                AppAction::Draft(Err(e))
+                | AppAction::Installed(Err(e))
+                | AppAction::Message(Err(e)) => {
+                    push_result(&AgentToolResult {
+                        tool: "app_create".to_string(),
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        error: e,
+                        tab_title: String::new(),
+                        tab_url: String::new(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn post_app_action(action: AppAction) {
+    let mut task = AppActionTask::new(std::sync::Arc::new(Mutex::new(Some(action))));
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+fn daemon_master_post(
+    path: &str,
+    body: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let Some(token) = daemon::master_token() else {
+        return Err(
+            "无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），AI 生成 APP 不可用"
+                .to_string(),
+        );
+    };
+    let origin = daemon::origin();
+    let (status, resp) =
+        daemon::http_post_json_timeout(&origin, path, &token, &body.to_string(), timeout_secs)
+            .ok_or_else(|| "daemon 无响应".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    if status == 200 || status == 201 {
+        Ok(parsed)
+    } else {
+        let detail = parsed
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or(&resp)
+            .to_string();
+        Err(format!("{detail}（HTTP {status}）"))
+    }
+}
+
+/// Generate a draft app (or revision) and open its preview.
+pub fn create_app(prompt: &str, revise_app_id: Option<String>) {
+    push_result(&AgentToolResult {
+        tool: "instruction".to_string(),
+        ok: true,
+        data: serde_json::json!({
+            "message": if revise_app_id.is_some() {
+                "AI 正在生成修订版，完成后打开预览，确认后才保存…"
+            } else {
+                "AI 正在生成应用，完成后打开预览，确认后才保存…"
+            },
+        }),
+        error: String::new(),
+        tab_title: String::new(),
+        tab_url: String::new(),
+    });
+    let prompt = prompt.to_string();
+    std::thread::spawn(move || {
+        let body = serde_json::json!({
+            "prompt": prompt,
+            "revise_app_id": revise_app_id,
+        });
+        let result = daemon_master_post("/api/apps/generate", &body, 300);
+        post_app_action(AppAction::Draft(result));
+    });
+}
+
+pub fn install_draft(draft_id: &str) {
+    let draft_id = draft_id.to_string();
+    std::thread::spawn(move || {
+        let result = daemon_master_post(
+            &format!("/api/apps/drafts/{draft_id}/install"),
+            &serde_json::json!({}),
+            30,
+        );
+        post_app_action(AppAction::Installed(result));
+    });
+}
+
+pub fn discard_draft(draft_id: &str) {
+    let draft_id = draft_id.to_string();
+    std::thread::spawn(move || {
+        // DELETE via the POST helper is not possible; use a raw
+        // request through the same master-token channel.
+        let result = daemon_master_delete(&format!("/api/apps/drafts/{draft_id}"))
+            .map(|_| "已放弃草稿，未保存任何内容。".to_string());
+        post_app_action(AppAction::Message(result));
+    });
+}
+
+pub fn rollback_app(app_id: &str) {
+    let app_id = app_id.to_string();
+    std::thread::spawn(move || {
+        let result = daemon_master_post(
+            &format!("/api/apps/{app_id}/rollback"),
+            &serde_json::json!({}),
+            30,
+        )
+        .map(|v| {
+            let version = v
+                .get("app")
+                .and_then(|a| a.get("version"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("?");
+            format!("已回滚到上一版（v{version}），数据不受影响，刷新应用页即可。")
+        });
+        post_app_action(AppAction::Message(result));
+    });
+}
+
+fn daemon_master_delete(path: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let Some(token) = daemon::master_token() else {
+        return Err("无法取得 daemon 主令牌".to_string());
+    };
+    let origin = daemon::origin();
+    let authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .ok_or("daemon 地址不合法")?
+        .trim_end_matches('/');
+    let mut stream =
+        std::net::TcpStream::connect(authority).map_err(|e| format!("daemon 无响应：{e}"))?;
+    let req = format!(
+        "DELETE {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    if raw.starts_with("HTTP/1.1 204") || raw.starts_with("HTTP/1.1 200") {
+        Ok(())
+    } else {
+        Err(format!(
+            "放弃草稿失败：{}",
+            raw.lines().next().unwrap_or("")
+        ))
     }
 }
