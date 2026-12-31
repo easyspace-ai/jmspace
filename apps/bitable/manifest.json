@@ -1,10 +1,1 @@
-{
-  "id": "bitable",
-  "name": "多维表格",
-  "version": "0.0.0",
-  "description": "飞书多维表格类数据工具",
-  "entry": "index.html",
-  "permissions": [
-    "kv"
-  ]
-}
+{"description":"飞书多维表格类数据工具（原 ketable 前端，数据走 jm-daemon）","entry":"index.html","id":"bitable","name":"多维表格","permissions":["data.collections","files"],"version":"0.1.0"}

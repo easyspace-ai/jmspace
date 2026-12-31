@@ -96,6 +96,42 @@ pub struct KvListResponse {
     pub keys: Vec<String>,
 }
 
+/// Document collections: generic JSON documents grouped by collection
+/// name inside a project. Apps map their domain objects onto these
+/// (e.g. bitable stores one whole base document per record).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CollectionListResponse {
+    pub project: String,
+    pub collection: String,
+    pub documents: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DocumentResponse {
+    pub project: String,
+    pub collection: String,
+    pub id: String,
+    pub document: serde_json::Value,
+}
+
+/// File upload: `data` is a data URL (`data:<mime>;base64,...`) or raw
+/// base64. Files are stored under the project's data directory.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileUploadRequest {
+    pub name: String,
+    pub data: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileResponse {
+    pub id: String,
+    pub name: String,
+    /// Same-origin path the file can be fetched from.
+    pub url: String,
+    pub size: u64,
+    pub mime: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,

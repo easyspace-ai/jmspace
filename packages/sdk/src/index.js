@@ -49,5 +49,42 @@ export function createClient({ baseUrl = "http://127.0.0.1:8787", project } = {}
         return (await request(`/kv`)).keys;
       },
     },
+    collection(name) {
+      const base = `/collections/${encodeURIComponent(name)}`;
+      return {
+        async list() {
+          return (await request(base)).documents;
+        },
+        async get(id) {
+          const entry = await request(`${base}/${encodeURIComponent(id)}`);
+          return entry ? entry.document : null;
+        },
+        async put(id, document) {
+          const entry = await request(`${base}/${encodeURIComponent(id)}`, {
+            method: "PUT",
+            body: JSON.stringify(document),
+          });
+          return entry.document;
+        },
+        async create(document) {
+          const entry = await request(base, {
+            method: "POST",
+            body: JSON.stringify(document),
+          });
+          return entry.document;
+        },
+        async delete(id) {
+          return (await request(`${base}/${encodeURIComponent(id)}`, { method: "DELETE" })) === null;
+        },
+      };
+    },
+    files: {
+      async upload(name, dataUrl) {
+        return request(`/files`, {
+          method: "POST",
+          body: JSON.stringify({ name, data: dataUrl }),
+        });
+      },
+    },
   };
 }

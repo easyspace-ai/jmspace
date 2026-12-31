@@ -22,15 +22,18 @@ jmspace/
 Daemon、只跑 Daemon 二进制在服务器（普通浏览器访问 APP）、
 本地外壳连远程 Daemon。
 
-当前阶段：**S0+S1 基础浏览器 + Daemon 最小骨架**（健康检查、
-按项目隔离的 KV）。后续切片：S2 Agent 经 CDP 操作标签页、
-S3 APP 安装/数据 API 完整化、S4 无头任务引擎。
+当前阶段：**S0+S1 基础浏览器 + Daemon 通用能力（KV / collections
+文档 / files / 静态 APP 托管）+ 第一个真 APP「多维表格」**
+（原 ketable 前端，见 `apps/bitable/`）。后续切片：S2 Agent 经
+CDP 操作标签页、APP 安装与权限、S4 无头任务引擎、AI 网关。
 
 ## jm-daemon（独立部署验证）
 
 ```sh
-cargo run -p jm-daemon -- --addr 127.0.0.1:8787 --data-dir ./jm-data
-# 或环境变量 JM_DAEMON_ADDR / JM_DATA_DIR
+cargo run -p jm-daemon -- --addr 127.0.0.1:8787 --data-dir ./jm-data --apps-dir apps
+# 或环境变量 JM_DAEMON_ADDR / JM_DATA_DIR / JM_APPS_DIR
+# 多维表格 APP（先在 apps/bitable 里 bun install && bun run build）:
+#   http://127.0.0.1:8787/apps/bitable/
 curl http://127.0.0.1:8787/health
 curl -X PUT http://127.0.0.1:8787/api/projects/crm/kv/settings \
   -H 'content-type: application/json' -d '{"value":{"theme":"dark"}}'

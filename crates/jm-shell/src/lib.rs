@@ -355,7 +355,17 @@ fn handle_command(cmd: Command) {
         Command::ActivateTab { id } => activate_tab(id),
         Command::ToggleSidebar => toggle_sidebar(),
         Command::OpenApp { app } => {
-            navigate_active(&format!("base://app/{app}"));
+            // Hosted apps are served by jm-daemon; the shell only
+            // builds the URL, it never links daemon code. Daemon
+            // origin is configurable for remote/server deployments.
+            const HOSTED_APPS: &[&str] = &["bitable"];
+            if HOSTED_APPS.contains(&app.as_str()) {
+                let origin = std::env::var("JM_DAEMON_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:8787".to_string());
+                navigate_active(&format!("{}/apps/{app}/", origin.trim_end_matches('/')));
+            } else {
+                navigate_active(&format!("base://app/{app}"));
+            }
         }
     }
 }

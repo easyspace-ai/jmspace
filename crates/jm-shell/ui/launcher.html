@@ -29,12 +29,12 @@
 </head>
 <body>
   <h1>应用启动器</h1>
-  <p class="sub">本地应用底座 · 内置 APP（占位，S3 接入 daemon 后为真实应用）</p>
+  <p class="sub">本地应用底座 · 内置 APP（多维表格已接入 jm-daemon，其余占位）</p>
   <div class="grid" id="grid"></div>
 <script>
   var apps = [
     { id:'notes',  name:'笔记',     desc:'Notion 类笔记，数据存底座',   icon:'&#128221;', color:'#f9ab00' },
-    { id:'table',  name:'多维表格', desc:'飞书多维表格类数据工具',      icon:'&#128202;', color:'#1a73e8' },
+    { id:'bitable', name:'多维表格', desc:'飞书多维表格类数据工具 · 数据存底座', icon:'&#128202;', color:'#1a73e8' },
     { id:'todo',   name:'待办',     desc:'任务清单与提醒',              icon:'&#9989;',   color:'#188038' }
   ];
   function send(cmd) { console.log("__BASE_CMD__" + JSON.stringify(cmd)); }

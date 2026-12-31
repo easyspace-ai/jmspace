@@ -6,3 +6,7 @@ cef-cache/
 __pycache__/
 jm-data/
 node_modules/
+
+# app build outputs
+apps/*/dist/
+apps/*/node_modules/
