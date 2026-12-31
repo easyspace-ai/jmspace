@@ -23,8 +23,11 @@
 //!
 //! Capabilities: per-project KV, document collections, file storage,
 //! static app hosting (`/apps/<app_id>/` serves
-//! `<apps-dir>/<app_id>/dist/` with SPA fallback), and the app
-//! registry (`GET /api/apps`, scanned from `<apps-dir>/*/manifest.json`).
+//! `<apps-dir>/<app_id>/dist/` with SPA fallback), the app
+//! registry (`GET /api/apps`, scanned from `<apps-dir>/*/manifest.json`),
+//! and JS custom routes/functions (`apps/<id>/functions/*.js` in a
+//! QuickJS sandbox, mounted at `/api/projects/<project>/fn/<path>`;
+//! see functions.rs).
 //!
 //! Auth (on by default): a master token is generated on first start
 //! and stored at `<data-dir>/master-token` (0600). Each app gets a
@@ -42,6 +45,8 @@
 //! Data isolation: one SQLite file per project under
 //! `<data-dir>/projects/<project>.db`.
 
+mod functions;
+
 use axum::{
     Json, Router,
     body::Body,
@@ -53,9 +58,9 @@ use axum::{
 };
 use jm_contracts::{
     AiChatRequest, AiChatResponse, AiStatusResponse, ApiError, AppInfo, AppManifest,
-    AppRegistryResponse, CollectionListResponse, DocumentResponse, FileResponse,
-    FileUploadRequest, HealthResponse, KvEntry, KvListResponse, KvPutRequest, PROTOCOL_VERSION,
-    normalize_permission, permission_granted, valid_project_id,
+    AppRegistryResponse, CollectionListResponse, DocumentResponse, FileResponse, FileUploadRequest,
+    HealthResponse, KvEntry, KvListResponse, KvPutRequest, PROTOCOL_VERSION, normalize_permission,
+    permission_granted, valid_project_id,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -65,25 +70,28 @@ use std::{
 };
 
 #[derive(Clone)]
-struct AppState {
-    data_dir: PathBuf,
-    apps_dir: PathBuf,
+pub(crate) struct AppState {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) apps_dir: PathBuf,
     /// Open per-project connections, created on first use.
     dbs: Arc<Mutex<HashMap<String, Connection>>>,
-    auth: Arc<AuthConfig>,
+    pub(crate) auth: Arc<AuthConfig>,
     /// Registry cache: (scanned_at, apps). Manifests change rarely;
     /// a 1s TTL keeps auth checks off the filesystem hot path.
     registry: Arc<Mutex<Option<(std::time::Instant, Vec<AppManifest>)>>>,
+    /// Function source cache: path -> (mtime, len, source). Edits
+    /// change mtime/len and are picked up on the next request.
+    pub(crate) fn_cache: Arc<Mutex<HashMap<PathBuf, (std::time::SystemTime, u64, String)>>>,
 }
 
-struct AuthConfig {
-    enabled: bool,
+pub(crate) struct AuthConfig {
+    pub(crate) enabled: bool,
     master_token: String,
     allowed_hosts: Vec<String>,
 }
 
 impl AppState {
-    fn with_db<T>(
+    pub(crate) fn with_db<T>(
         &self,
         project: &str,
         f: impl FnOnce(&Connection) -> Result<T, String>,
@@ -94,7 +102,8 @@ impl AppState {
         let mut dbs = self.dbs.lock().expect("db mutex");
         if !dbs.contains_key(project) {
             let dir = self.data_dir.join("projects");
-            std::fs::create_dir_all(&dir).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
             let conn = Connection::open(dir.join(format!("{project}.db")))
                 .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
             conn.execute_batch(
@@ -126,8 +135,13 @@ impl AppState {
     }
 }
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ApiError>) {
-    (status, Json(ApiError { error: msg.to_string() }))
+pub(crate) fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ApiError>) {
+    (
+        status,
+        Json(ApiError {
+            error: msg.to_string(),
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +315,7 @@ fn scan_manifests(apps_dir: &std::path::Path) -> Vec<AppManifest> {
 }
 
 impl AppState {
-    fn manifests(&self) -> Vec<AppManifest> {
+    pub(crate) fn manifests(&self) -> Vec<AppManifest> {
         let mut cache = self.registry.lock().expect("registry mutex");
         if let Some((at, apps)) = cache.as_ref() {
             if at.elapsed() < std::time::Duration::from_secs(1) {
@@ -362,11 +376,7 @@ fn host_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
         || allowed.iter().any(|a| a.eq_ignore_ascii_case(&name))
 }
 
-async fn host_guard(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn host_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if host_allowed(req.headers(), &state.auth.allowed_hosts) {
         next.run(req).await
     } else {
@@ -374,7 +384,7 @@ async fn host_guard(
     }
 }
 
-fn request_token(req: &Request) -> Option<String> {
+pub(crate) fn request_token(req: &Request) -> Option<String> {
     if let Some(auth) = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -386,9 +396,8 @@ fn request_token(req: &Request) -> Option<String> {
     }
     // ?token= for file URLs loaded via <img> etc.
     req.uri().query().and_then(|q| {
-        q.split('&').find_map(|pair| {
-            pair.strip_prefix("token=").map(|t| t.to_string())
-        })
+        q.split('&')
+            .find_map(|pair| pair.strip_prefix("token=").map(|t| t.to_string()))
     })
 }
 
@@ -398,7 +407,12 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
     if !state.auth.enabled {
         return next.run(req).await;
     }
-    let segments: Vec<&str> = req.uri().path().split('/').filter(|s| !s.is_empty()).collect();
+    let segments: Vec<&str> = req
+        .uri()
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
     let (project, required) = match segments.as_slice() {
         ["api", "projects", project, kind, ..] => {
             let required = match *kind {
@@ -443,13 +457,13 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
 }
 
 /// Who a request token belongs to.
-enum Caller {
+pub(crate) enum Caller {
     Master,
     App(AppManifest),
     Invalid,
 }
 
-fn authenticate(state: &AppState, token: &str) -> Caller {
+pub(crate) fn authenticate(state: &AppState, token: &str) -> Caller {
     if token_eq(token, &state.auth.master_token) {
         return Caller::Master;
     }
@@ -488,11 +502,11 @@ async fn ai_auth(State(state): State<AppState>, req: Request, next: Next) -> Res
 // AI gateway: daemon-held model config, OpenAI-compatible upstream
 // ---------------------------------------------------------------------------
 
-struct AiConfig {
-    base_url: String,
-    model: String,
-    api_key: String,
-    timeout_secs: u64,
+pub(crate) struct AiConfig {
+    pub(crate) base_url: String,
+    pub(crate) model: String,
+    pub(crate) api_key: String,
+    pub(crate) timeout_secs: u64,
 }
 
 fn env_first(names: &[&str]) -> Option<String> {
@@ -507,7 +521,7 @@ fn env_first(names: &[&str]) -> Option<String> {
 /// Read per request so editing the file takes effect without a
 /// daemon restart. Returns None when base_url/model are missing
 /// or the base URL is not http(s).
-fn load_ai_config(data_dir: &std::path::Path) -> Option<AiConfig> {
+pub(crate) fn load_ai_config(data_dir: &std::path::Path) -> Option<AiConfig> {
     let mut base_url = String::new();
     let mut model = String::new();
     let mut api_key = String::new();
@@ -544,9 +558,7 @@ fn load_ai_config(data_dir: &std::path::Path) -> Option<AiConfig> {
         }
     }
     let base_url = base_url.trim_end_matches('/').to_string();
-    if model.is_empty()
-        || !(base_url.starts_with("http://") || base_url.starts_with("https://"))
-    {
+    if model.is_empty() || !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
         return None;
     }
     Some(AiConfig {
@@ -598,7 +610,7 @@ async fn ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> {
     }
 }
 
-const AI_NOT_CONFIGURED: &str = "AI 网关尚未配置模型：请在 daemon 数据目录的 ai.json 填写 \
+pub(crate) const AI_NOT_CONFIGURED: &str = "AI 网关尚未配置模型：请在 daemon 数据目录的 ai.json 填写 \
     base_url/model/api_key，或设置环境变量 JM_AI_BASE_URL/JM_AI_MODEL/JM_AI_API_KEY 后重试\
     （支持 OpenAI 兼容接口与本地 Ollama，如 http://127.0.0.1:11434/v1）";
 
@@ -659,7 +671,7 @@ async fn ai_chat(
 /// Blocking upstream call (spawn_blocking). Errors are explicit:
 /// 504 on timeout, 502 on connect/upstream/parse failure. The API
 /// key is only ever sent to the configured upstream.
-fn ai_upstream(
+pub(crate) fn ai_upstream(
     cfg: &AiConfig,
     payload: &serde_json::Value,
 ) -> Result<String, (StatusCode, String)> {
@@ -678,17 +690,17 @@ fn ai_upstream(
         if msg.to_ascii_lowercase().contains("timeout") || msg.contains("timed out") {
             (
                 StatusCode::GATEWAY_TIMEOUT,
-                format!("AI 接口请求超时（{} 秒），请检查模型响应速度或网络", cfg.timeout_secs),
+                format!(
+                    "AI 接口请求超时（{} 秒），请检查模型响应速度或网络",
+                    cfg.timeout_secs
+                ),
             )
         } else {
             (StatusCode::BAD_GATEWAY, format!("无法连接 AI 服务：{msg}"))
         }
     })?;
     let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .unwrap_or_default();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
     if !(200..300).contains(&status) {
         let detail = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
@@ -958,7 +970,7 @@ async fn doc_delete(
     }
 }
 
-fn unix_millis() -> u128 {
+pub(crate) fn unix_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -1034,16 +1046,25 @@ async fn file_upload(
         ),
         _ => ("application/octet-stream".to_string(), req.data.as_str()),
     };
-    let bytes = decode_base64(b64)
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid base64 data"))?;
+    let bytes =
+        decode_base64(b64).ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid base64 data"))?;
     let mime = mime_for(&req.name, &mime_hint);
     let safe_name: String = req
         .name
         .chars()
-        .map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let id = format!("{}-{}", unix_millis(), safe_name);
-    let dir = state.data_dir.join("projects").join(format!("{project}-files"));
+    let dir = state
+        .data_dir
+        .join("projects")
+        .join(format!("{project}-files"));
     std::fs::create_dir_all(&dir)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     std::fs::write(dir.join(&id), &bytes)
@@ -1077,11 +1098,9 @@ async fn file_get(
         return Err(err(StatusCode::BAD_REQUEST, "invalid file id"));
     }
     let meta = state.with_db(&project, |conn| {
-        conn.query_row(
-            "SELECT name, mime FROM files WHERE id = ?1",
-            [&id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
+        conn.query_row("SELECT name, mime FROM files WHERE id = ?1", [&id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .optional()
         .map_err(|e| e.to_string())
     })?;
@@ -1093,8 +1112,8 @@ async fn file_get(
         .join("projects")
         .join(format!("{project}-files"))
         .join(&id);
-    let bytes = std::fs::read(&path)
-        .map_err(|_| err(StatusCode::NOT_FOUND, "file content missing"))?;
+    let bytes =
+        std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "file content missing"))?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .body(Body::from(bytes))
@@ -1143,18 +1162,18 @@ fn serve_app_file(
         _ if !rel.contains('.') => dist_canon.join("index.html"),
         _ => return Err(err(StatusCode::NOT_FOUND, "not found")),
     };
-    let mut bytes = std::fs::read(&file)
-        .map_err(|_| err(StatusCode::NOT_FOUND, "not found"))?;
+    let mut bytes = std::fs::read(&file).map_err(|_| err(StatusCode::NOT_FOUND, "not found"))?;
     // Inject the app's capability token into its entry page so the
     // frontend can call the data API. Only index.html gets it; the
     // token is bound to this app id + manifest permissions.
-    if state.auth.enabled
-        && file.file_name().and_then(|n| n.to_str()) == Some("index.html")
-    {
+    if state.auth.enabled && file.file_name().and_then(|n| n.to_str()) == Some("index.html") {
         if let Some(m) = state.manifests().into_iter().find(|m| m.id == app) {
             let token = app_token(&state.auth.master_token, &m);
-            let perms: Vec<String> =
-                m.permissions.iter().map(|p| normalize_permission(p)).collect();
+            let perms: Vec<String> = m
+                .permissions
+                .iter()
+                .map(|p| normalize_permission(p))
+                .collect();
             let inject = format!(
                 "<script>window.__JM_APP__={{appId:{:?},project:{:?},token:{:?},permissions:{:?}}};</script>",
                 m.id, m.id, token, perms
@@ -1185,11 +1204,10 @@ fn serve_app_file(
         .expect("response"))
 }
 
-
 struct Config {
     addr: String,
-    data_dir: PathBuf,
-    apps_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) apps_dir: PathBuf,
     allowed_hosts: Vec<String>,
     auth_enabled: bool,
 }
@@ -1285,6 +1303,7 @@ async fn main() {
             allowed_hosts: cfg.allowed_hosts.clone(),
         }),
         registry: Arc::new(Mutex::new(None)),
+        fn_cache: Arc::new(Mutex::new(HashMap::new())),
     };
     let data = Router::new()
         .route("/api/projects/{project}/kv", get(kv_list))
@@ -1306,17 +1325,24 @@ async fn main() {
             state.clone(),
             data_auth,
         ));
+    let functions = Router::new()
+        .route(
+            "/api/projects/{project}/fn/{*path}",
+            axum::routing::any(functions::fn_dispatch),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            functions::fn_auth,
+        ));
     let ai = Router::new()
         .route("/api/ai/status", get(ai_status))
         .route("/api/ai/chat", post(ai_chat))
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            ai_auth,
-        ));
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), ai_auth));
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/apps", get(app_registry))
         .merge(data)
+        .merge(functions)
         .merge(ai)
         .route("/apps/{app}", get(app_root))
         .route("/apps/{app}/", get(app_root))
@@ -1335,7 +1361,11 @@ async fn main() {
         cfg.addr,
         cfg.data_dir.display(),
         cfg.apps_dir.display(),
-        if cfg.auth_enabled { "on" } else { "OFF (--no-auth)" },
+        if cfg.auth_enabled {
+            "on"
+        } else {
+            "OFF (--no-auth)"
+        },
         ai_state
     );
     axum::serve(listener, app)
@@ -1372,19 +1402,35 @@ mod tests {
             permissions: perms.iter().map(|s| s.to_string()).collect(),
             icon: String::new(),
             color: String::new(),
+            fetch_hosts: Vec::new(),
         }
     }
 
     #[test]
     fn app_token_binds_id_and_permissions() {
-        let a = app_token("master", &manifest("bitable", &["data.collections", "files"]));
+        let a = app_token(
+            "master",
+            &manifest("bitable", &["data.collections", "files"]),
+        );
         // Permission order and legacy names do not change the token.
         let b = app_token("master", &manifest("bitable", &["files", "collections"]));
         assert_eq!(a, b);
         // Different app or permission set -> different token.
-        assert_ne!(a, app_token("master", &manifest("notes", &["data.collections", "files"])));
-        assert_ne!(a, app_token("master", &manifest("bitable", &["data.collections"])));
-        assert_ne!(a, app_token("other-master", &manifest("bitable", &["data.collections", "files"])));
+        assert_ne!(
+            a,
+            app_token("master", &manifest("notes", &["data.collections", "files"]))
+        );
+        assert_ne!(
+            a,
+            app_token("master", &manifest("bitable", &["data.collections"]))
+        );
+        assert_ne!(
+            a,
+            app_token(
+                "other-master",
+                &manifest("bitable", &["data.collections", "files"])
+            )
+        );
     }
 
     #[test]
@@ -1402,12 +1448,18 @@ mod tests {
 
     #[test]
     fn ai_origin_strips_path_and_userinfo() {
-        assert_eq!(ai_origin("http://127.0.0.1:11434/v1"), "http://127.0.0.1:11434");
+        assert_eq!(
+            ai_origin("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434"
+        );
         assert_eq!(
             ai_origin("https://user:secret@api.example.com/v1/"),
             "https://api.example.com"
         );
-        assert_eq!(ai_provider_hint(Some("http://127.0.0.1:11434")), "Ollama 本地模型");
+        assert_eq!(
+            ai_provider_hint(Some("http://127.0.0.1:11434")),
+            "Ollama 本地模型"
+        );
         assert_eq!(ai_provider_hint(None), "未配置");
     }
 

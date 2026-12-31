@@ -6,7 +6,8 @@
   "permissions": [
     "data.collections",
     "files",
-    "ai.chat"
+    "ai.chat",
+    "functions"
   ],
   "version": "0.1.0",
   "icon": "📊",

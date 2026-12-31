@@ -89,6 +89,39 @@ export function createClient({ baseUrl = "http://127.0.0.1:8787", project, token
         },
       };
     },
+    /**
+     * Call one of the app's backend functions
+     * (apps/<id>/functions/*.js, manifest permission "functions").
+     *   await base.fn("/stats")
+     *   await base.fn("/inbound/base-1", { method: "POST", body: { values: {...} } })
+     * Returns the parsed JSON body (or text); throws with the
+     * daemon's explicit error on non-2xx.
+     */
+    async fn(path, { method = "GET", body, headers = {} } = {}) {
+      const clean = path.startsWith("/") ? path : `/${path}`;
+      const res = await fetch(`${root}/fn${clean}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+          ...headers,
+        },
+        ...(body !== undefined
+          ? { body: typeof body === "string" ? body : JSON.stringify(body) }
+          : {}),
+      });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = text;
+      }
+      if (!res.ok) {
+        throw new Error((data && data.error) || `jm-daemon fn ${res.status}: ${text}`);
+      }
+      return data;
+    },
     files: {
       async upload(name, dataUrl) {
         return request(`/files`, {

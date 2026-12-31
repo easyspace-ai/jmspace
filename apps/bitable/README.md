@@ -34,6 +34,15 @@ AI 生成/建表/公式/提取/查询/清洗/简报已接回：提示词在适�
 或 `JM_AI_*` 环境变量，见仓库根 README），未配置时 UI 显示明确的
 未配置状态与配法。
 
+## 后端函数（functions/）
+
+manifest 声明 `functions` 后，`functions/stats.js` 由 daemon
+QuickJS 沙箱执行：`GET /api/projects/bitable/fn/stats` 返回各
+base 的表/记录计数；`POST /api/projects/bitable/fn/inbound/:baseId`
+为入站 webhook（请求头 `x-inbound-token` 须与该 base 的
+`inboundToken` 一致，body `{tableId?, values}` 追加一条记录）。
+调用需 APP 能力令牌或主令牌。函数 API 与限额见仓库根 README。
+
 ## 降级（底座尚未提供的能力）
 
 自动化 webhook 与入站令牌、备份快照、WebDAV 同步、孤儿附件清理：

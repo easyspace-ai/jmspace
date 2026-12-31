@@ -26,7 +26,10 @@ pub struct AppManifest {
     #[serde(default)]
     pub entry: String,
     /// Capability permissions requested at install time,
-    /// e.g. ["data.kv", "data.collections", "files", "tasks", "ai"].
+    /// e.g. ["data.kv", "data.collections", "files", "ai.chat",
+    /// "functions"] ("functions" enables apps/<id>/functions/*.js
+    /// backend routes; the functions themselves still need the
+    /// data/ai permissions for the capability APIs they call).
     /// The daemon re-checks these on every data API call against the
     /// app's capability token.
     #[serde(default)]
@@ -37,6 +40,12 @@ pub struct AppManifest {
     /// Launcher accent color (CSS color); optional.
     #[serde(default)]
     pub color: String,
+    /// Hostnames the app's backend functions may fetch
+    /// (`base.fetch` in `functions/*.js`). Exact host match,
+    /// optionally with port ("api.example.com", "127.0.0.1:9000").
+    /// Empty = no outbound network from functions.
+    #[serde(default)]
+    pub fetch_hosts: Vec<String>,
 }
 
 /// Canonical capability permission names. Legacy short names from
@@ -95,26 +104,40 @@ pub struct AppRegistryResponse {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeCommand {
     Ready,
-    Navigate { input: String },
+    Navigate {
+        input: String,
+    },
     Back,
     Forward,
     Reload,
-    NewTab { url: Option<String> },
-    CloseTab { id: u64 },
-    ActivateTab { id: u64 },
+    NewTab {
+        url: Option<String>,
+    },
+    CloseTab {
+        id: u64,
+    },
+    ActivateTab {
+        id: u64,
+    },
     ToggleSidebar,
-    OpenApp { app: String },
+    OpenApp {
+        app: String,
+    },
     /// Run one Agent tool against the active content tab. Only the
     /// sidebar (a trusted base:// page) sends this; the shell
     /// executes it over in-process CDP and pushes the result back
     /// into the sidebar. Web pages cannot send bridge commands.
-    AgentTool { call: AgentToolCall },
+    AgentTool {
+        call: AgentToolCall,
+    },
     /// Free-text instruction from the sidebar input. Known phrasings
     /// are parsed deterministically (see `parse_agent_instruction`)
     /// without a model call; anything else goes through the daemon
     /// AI gateway, which must produce the same `AgentToolCall` shape
     /// (strictly validated by `validate_agent_tool_call`).
-    AgentInstruction { text: String },
+    AgentInstruction {
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,9 +242,14 @@ impl AgentToolCall {
             AgentToolCall::Fill { selector, value } => {
                 format!("填写 {selector} 为「{value}」")
             }
-            AgentToolCall::SaveToBitable { title, rows, text, .. } => {
+            AgentToolCall::SaveToBitable {
+                title, rows, text, ..
+            } => {
                 if rows.is_empty() {
-                    format!("把提取文本存入多维表格「{title}」（{} 字）", text.chars().count())
+                    format!(
+                        "把提取文本存入多维表格「{title}」（{} 字）",
+                        text.chars().count()
+                    )
                 } else {
                     format!("把 {} 行数据存入多维表格「{title}」", rows.len())
                 }
@@ -368,7 +396,9 @@ pub const AGENT_SUPPORTED_INSTRUCTIONS: &[&str] = &[
 pub fn parse_agent_instruction(text: &str) -> Option<AgentToolCall> {
     let text = text.trim();
     match text {
-        "提取文本" | "提取文字" | "extract text" => return Some(AgentToolCall::ExtractText),
+        "提取文本" | "提取文字" | "extract text" => {
+            return Some(AgentToolCall::ExtractText);
+        }
         "提取链接" | "extract links" => return Some(AgentToolCall::ExtractLinks),
         "提取表格" | "extract table" => return Some(AgentToolCall::ExtractTable),
         "截图" | "screenshot" => return Some(AgentToolCall::Screenshot),
@@ -564,10 +594,9 @@ mod tests {
         }
         assert!(parse_agent_instruction("帮我订机票").is_none());
         // Tool call wire format round-trips through the bridge.
-        let cmd: BridgeCommand = serde_json::from_str(
-            r#"{"type":"agent_tool","call":{"tool":"click","text":"登录"}}"#,
-        )
-        .unwrap();
+        let cmd: BridgeCommand =
+            serde_json::from_str(r#"{"type":"agent_tool","call":{"tool":"click","text":"登录"}}"#)
+                .unwrap();
         assert!(matches!(cmd, BridgeCommand::AgentTool { .. }));
     }
 
@@ -576,10 +605,8 @@ mod tests {
         let ok = validate_agent_tool_call(&serde_json::json!({"tool":"extract_table"})).unwrap();
         assert!(matches!(ok, AgentToolCall::ExtractTable));
         assert!(!ok.is_write());
-        let ok = validate_agent_tool_call(
-            &serde_json::json!({"tool":"click","text":"登录"}),
-        )
-        .unwrap();
+        let ok =
+            validate_agent_tool_call(&serde_json::json!({"tool":"click","text":"登录"})).unwrap();
         assert!(ok.is_write());
         assert_eq!(ok.describe(), "点击「登录」");
         // Unknown tool / field / wrong type / missing required: reject.
@@ -594,7 +621,10 @@ mod tests {
             serde_json::json!("extract_table"),
             serde_json::json!({}),
         ] {
-            assert!(validate_agent_tool_call(&bad).is_err(), "should reject {bad}");
+            assert!(
+                validate_agent_tool_call(&bad).is_err(),
+                "should reject {bad}"
+            );
         }
         assert!(permission_granted(&["ai".into()], "ai.chat"));
     }

@@ -26,8 +26,8 @@ Daemon、只跑 Daemon 二进制在服务器（普通浏览器访问 APP）、
 文档 / files / 静态 APP 托管）+ 第一个真 APP「多维表格」+
 底座一体化（外壳自动拉起/守护 Daemon、APP 注册表、能力令牌
 鉴权与权限复检）+ Agent 侧边栏经 CDP 操作标签页 + AI 网关
-（bitable AI 功能接回、侧边栏自然语言指令）**。后续切片：
-S4 无头任务引擎、JS 自定义路由/函数。
+（bitable AI 功能接回、侧边栏自然语言指令）+ JS 自定义
+路由/函数（QuickJS 沙箱）**。后续切片：S4 无头任务引擎。
 
 ## 一体化运行（一条命令）
 
@@ -98,6 +98,42 @@ JM_AI_BASE_URL=https://api.deepseek.com/v1 JM_AI_MODEL=deepseek-chat JM_AI_API_K
 - 侧边栏自然语言指令：已知句式本地解析不花模型调用；未知指令经
   网关产出工具调用 JSON，严格校验后执行，写操作（点击/填写/保存）
   先在侧边栏确认。
+
+### JS 自定义路由/函数（PocketBase 式后端扩展）
+
+APP 在 manifest 声明 `functions` 权限后，可带后端 JS：
+`apps/<id>/functions/*.js`，daemon 用 QuickJS 沙箱执行，路由挂
+`/api/projects/<project>/fn/<path>`（与数据 API 同形，APP 令牌
+只能调自己 project 的函数，主令牌全通；改文件即热重载，无需
+重启 daemon）。
+
+```js
+// apps/bitable/functions/stats.js
+base.route("GET", "/stats", (req) => {
+  const bases = base.collection("bases").list();
+  return { bases: bases.length };
+});
+base.route("POST", "/inbound/:baseId", (req) => {
+  // req: {method, path, query, params, headers, body, rawBody}
+  // 返回值：对象->JSON 200，字符串->文本，null->204，
+  // {status, body}->显式状态码。handler 必须同步。
+  return { status: 201, body: { ok: true } };
+});
+```
+
+沙箱能力 API（全部同步，每次调用按 manifest 权限复检，只限
+自己 project）：`base.kv.get/set/delete/keys`（`data.kv`）、
+`base.collection(name).list/get/put/create/delete`
+（`data.collections`）、`base.ai.chat(messages, opts?)`
+（`ai.chat`，经 AI 网关）、`base.log(...)`、`base.fetch(url, opts?)`
+——仅 manifest `fetch_hosts` 白名单域名（精确 host 或 host:port，
+不跟随重定向，5s 超时）。上下文里没有文件系统、进程、
+`require`、原生 `fetch`。限额：JS 执行默认 5s 超时
+（`JM_FN_TIMEOUT_MS` 可调，死循环 504）、64MiB 内存、512KiB 栈；
+函数抛错返回 500 带错误信息，不影响 daemon。前端调用走 SDK
+`base.fn("/stats")` / `base.fn(path, {method, body, headers})`。
+示例见 `apps/bitable/functions/stats.js`（统计 + 入站 webhook）。
+
 
 ## 架构
 

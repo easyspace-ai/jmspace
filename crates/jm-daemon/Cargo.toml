@@ -18,3 +18,6 @@ serde_json.workspace = true
 # via spawn_blocking; rustls for cloud endpoints, plain HTTP works
 # for local Ollama.
 ureq = { version = "3", features = ["json"] }
+# JS custom routes/functions sandbox (QuickJS). No loader/fs/net
+# features: function code only sees the injected `base` capability API.
+rquickjs = "0.11"
