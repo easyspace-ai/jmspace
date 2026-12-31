@@ -596,6 +596,14 @@ wrap_request_handler! {
     }
 }
 
+/// CEF's `os_event` argument type differs per platform.
+#[cfg(target_os = "macos")]
+type OsEventArg<'a> = *mut u8;
+#[cfg(target_os = "windows")]
+type OsEventArg<'a> = Option<&'a mut sys::MSG>;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+type OsEventArg<'a> = Option<&'a mut sys::XEvent>;
+
 wrap_keyboard_handler! {
     struct ShellKeyboardHandler {
         role: Role,
@@ -606,7 +614,7 @@ wrap_keyboard_handler! {
             &self,
             _browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
-            _os_event: Option<&mut sys::XEvent>,
+            _os_event: OsEventArg<'_>,
             _is_keyboard_shortcut: Option<&mut i32>,
         ) -> i32 {
             let Some(event) = event else { return 0 };
