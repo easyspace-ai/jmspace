@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build+package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14        # Apple Silicon (ARM64)
+          - os: windows-latest  # Windows x64
+          - os: ubuntu-latest   # Linux x64 (dev verification)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install bun (bitable frontend build)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache cargo + CEF
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.local/share/cef
+            target
+          key: ${{ matrix.os }}-cef158-${{ hashFiles('Cargo.lock') }}
+
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libx11-dev libnss3 libasound2t64 xvfb
+
+      # cef-rs ships an export-cef-dir tool that downloads the matching
+      # CEF binary distribution. We fetch it from the cef-rs repo pinned
+      # to the same release line as the `cef` crate in Cargo.toml.
+      - name: Download CEF binaries
+        shell: bash
+        run: |
+          if [ ! -d "$HOME/.local/share/cef" ]; then
+            git clone --depth 1 --branch 158.1.1+158.0.7 \
+              https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs || \
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs
+            cargo run --manifest-path /tmp/cef-rs/Cargo.toml \
+              -p export-cef-dir -- --force "$HOME/.local/share/cef"
+          fi
+          if [ ! -d /tmp/cef-rs ]; then
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git /tmp/cef-rs
+          fi
+
+      - name: Build + test
+        shell: bash
+        run: |
+          export CEF_PATH="$HOME/.local/share/cef"
+          cargo build --workspace --release
+          cargo test --workspace --release
+
+      # Docs route/link consistency + SDK scaffold smoke (no daemon
+      # needed; SDK integration test runs in verify scripts locally).
+      - name: Docs + SDK checks
+        shell: bash
+        run: |
+          python3 scripts/check_docs.py
+          node packages/sdk/test/scaffold.mjs
+
+      # Package into an installable artifact per platform:
+      # macOS .app (+dmg), Windows zip, Linux tar.gz. Each package
+      # contains shell + jm-daemon + built-in apps + CEF runtime.
+      - name: Package (macOS .app + dmg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          export CEF_PATH="$HOME/.local/share/cef"
+          export CEF_RS_DIR=/tmp/cef-rs
+          SKIP_BUILD=1 bash scripts/package-macos.sh --dmg
+
+      - name: Package (Windows zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CEF_PATH = "$env:USERPROFILE\.local\share\cef"
+          $env:CEF_RS_DIR = "C:\tmp\cef-rs"
+          if (-not (Test-Path $env:CEF_RS_DIR)) {
+            git clone --depth 1 https://github.com/tauri-apps/cef-rs.git $env:CEF_RS_DIR
+          }
+          $env:SKIP_BUILD = "1"
+          pwsh scripts/package-windows.ps1
+
+      - name: Package (Linux tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export CEF_PATH="$HOME/.local/share/cef"
+          SKIP_BUILD=1 bash scripts/package.sh
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: jmspace-${{ matrix.os }}
+          path: dist-package/
+          if-no-files-found: error
