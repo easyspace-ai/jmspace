@@ -59,7 +59,8 @@ SHELL_SCRIPTS = [
     "verify_ui", "verify_launcher", "verify_agent",
     "verify_agent_plan", "verify_appgen", "verify_install_origin",
     "verify_store", "verify_history_bookmarks",
-    "verify_downloads_find_zoom", "verify_settings_playground",
+    "verify_downloads_find_zoom", "verify_clipboard",
+    "verify_settings_playground",
     "verify_package",
 ]
 

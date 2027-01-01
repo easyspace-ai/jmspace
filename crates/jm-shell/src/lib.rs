@@ -1794,6 +1794,17 @@ wrap_request_handler! {
     }
 }
 
+/// Editing command dispatched by the host for Cmd/Ctrl edit keys.
+enum EditCommand {
+    Copy,
+    Cut,
+    Paste,
+    PasteMatchStyle,
+    SelectAll,
+    Undo,
+    Redo,
+}
+
 /// CEF's `os_event` argument type differs per platform.
 #[cfg(target_os = "macos")]
 type OsEventArg<'a> = *mut u8;
@@ -1810,7 +1821,7 @@ wrap_keyboard_handler! {
     impl KeyboardHandler {
         fn on_pre_key_event(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             event: Option<&KeyEvent>,
             _os_event: OsEventArg<'_>,
             _is_keyboard_shortcut: Option<&mut i32>,
@@ -1844,6 +1855,51 @@ wrap_keyboard_handler! {
                 || mods & (sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN.0 as u32) != 0;
             if !accel {
                 return 0;
+            }
+            // Edit commands: Cmd/Ctrl+C/X/V/A/Z/Y must work in every
+            // view (address bar, APP pages, sidebar, Playground).
+            // Alloy has no native Edit menu to dispatch these: on
+            // macOS the menu key equivalents never fire (the bundle
+            // ships no MainMenu.nib) and Ctrl is not an editing
+            // modifier in Blink's Mac key bindings, so both Cmd and
+            // Ctrl were dead there. The host therefore maps both
+            // modifiers to the focused frame's edit commands on all
+            // platforms and swallows the key, so the renderer does
+            // not also apply its own (Linux/Windows) handling and
+            // paste twice. Alt combos are left to the page.
+            let alt = mods & (sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0 as u32) != 0;
+            if !alt {
+                let shift =
+                    mods & (sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN.0 as u32) != 0;
+                let edit = match (event.windows_key_code, shift) {
+                    (67, _) => Some(EditCommand::Copy),       // C
+                    (88, _) => Some(EditCommand::Cut),        // X
+                    (86, false) => Some(EditCommand::Paste),  // V
+                    (86, true) => Some(EditCommand::PasteMatchStyle),
+                    (65, _) => Some(EditCommand::SelectAll),  // A
+                    (90, false) => Some(EditCommand::Undo),   // Z
+                    (90, true) => Some(EditCommand::Redo),    // Shift+Z
+                    (89, _) => Some(EditCommand::Redo),       // Y
+                    _ => None,
+                };
+                if let Some(edit) = edit {
+                    if let Some(frame) = browser
+                        .and_then(|b| b.focused_frame().or_else(|| b.main_frame()))
+                    {
+                        match edit {
+                            EditCommand::Copy => frame.copy(),
+                            EditCommand::Cut => frame.cut(),
+                            EditCommand::Paste => frame.paste(),
+                            EditCommand::PasteMatchStyle => {
+                                frame.paste_and_match_style()
+                            }
+                            EditCommand::SelectAll => frame.select_all(),
+                            EditCommand::Undo => frame.undo(),
+                            EditCommand::Redo => frame.redo(),
+                        }
+                    }
+                    return 1;
+                }
             }
             match event.windows_key_code {
                 84 => {

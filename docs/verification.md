@@ -684,3 +684,24 @@ cargo-test 88 passed；SDK 两套全过；daemon 脚本 19/19；
 未验证：Mac/Windows 实机全量（harness 为 Linux/Xvfb）、
 打包包为既有 dist-package 构建（非本轮重打，含侧边栏
 修复前的外壳；下次 package.sh 后自动覆盖）。
+
+## 复制粘贴修复（2027-01-01，zhao Mac 实测反馈）
+
+根因：Alloy 外壳没有原生 Edit 菜单。macOS 上 Cmd+C/V 靠主菜单
+key equivalent 派发，但包内没有 MainMenu.nib（mac.rs 的
+loadNibNamed 静默失败），Ctrl 又不是 Blink Mac 键绑定的编辑
+修饰键，于是 Cmd/Ctrl 在地址栏与 APP 页双双失效（Linux 上
+Ctrl 由 Blink 原生处理、Cmd 无效，基线脚本实测）。
+
+修：`on_pre_key_event` 宿主拦截 Cmd/Ctrl+C/X/V/A/Z/Y
+（Shift+Z 重做、Shift+V 粘贴并匹配样式，Alt 组合放行给页面），
+调焦点 frame 的 edit commands 并吞键，避免渲染器再处理一遍
+导致双粘贴。代价：页面收不到这组组合的 keydown，无法
+preventDefault 自定义（与原生浏览器菜单派发一致量级）。
+
+验证：新增 `scripts/verify_clipboard.py`（已入 verify_all
+外壳组），CDP 真实按键路径断言地址栏/页面输入框与文本选区/
+侧边栏/Playground 编辑器的 Ctrl 与 Cmd 两套
+select-all/copy/paste/cut、undo/redo、跨视图粘贴，全过；
+verify_ui、verify_downloads_find_zoom 回归全过。
+未验证：Mac 实机 Cmd 手感与 IME 组合中按 Cmd+C 的行为。
