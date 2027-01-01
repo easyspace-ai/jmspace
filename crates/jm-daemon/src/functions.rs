@@ -21,7 +21,8 @@
 //! `fetch` exists in the context. The only host surface is the
 //! injected `base` object, and every capability re-checks the
 //! manifest: `base.kv` needs `data.kv`, `base.collection` needs
-//! `data.collections`, `base.ai.chat` needs `ai.chat`, and
+//! `data.collections`, `base.ai.chat` needs `ai.chat`,
+//! `base.mail.send` needs `mail.send`, and
 //! `base.fetch` only reaches hosts listed in the manifest's
 //! `fetch_hosts`. Limits: JS execution deadline (default 5s,
 //! `JM_FN_TIMEOUT_MS`), 64 MiB memory, 512 KiB stack; host calls
@@ -33,11 +34,38 @@
 //! handlers, invoked by function jobs declared in the manifest
 //! `schedules` list or created via the jobs API. `base.log` output
 //! is captured into the job run record.
+//!
+//! Shared modules: entry files using `import`/`export` are
+//! evaluated as ES modules and may import relative paths inside
+//! the app's own `functions/` directory (conventionally
+//! `functions/lib/*.js`):
+//!
+//! ```js
+//! // functions/stats.js
+//! import { summarize } from "./lib/util.js"; // ".js" optional
+//! import { helper } from "lib/helper.js";   // lib/ = functions/lib/
+//! ```
+//!
+//! The custom QuickJS loader rejects absolute paths, bare package
+//! names, and anything escaping `functions/` (including via
+//! symlinks); static import cycles are reported by name instead
+//! of silently yielding half-initialized bindings. Files without
+//! import/export keep the legacy sloppy-script evaluation, so
+//! existing function files are unaffected. Every request builds a
+//! fresh runtime and sources go through the mtime cache, so edits
+//! to entry or lib files hot-reload on the next call.
+//!
+//! `base.fetchStream(url, opts?, onChunk)` is the streaming twin
+//! of `base.fetch`: same `fetch_hosts` allowlist, no redirects,
+//! 5s timeout; `onChunk(text, index)` fires per chunk in order
+//! and the call returns `{status, bytes, chunks, truncated}`.
+//! `opts.maxBytes` (default 1 MiB, max 16 MiB) caps the body —
+//! hitting it stops the read and sets `truncated: true` rather
+//! than buffering unbounded data. Each HTTP/scheduled execution
+//! also lands in the unified log (source `function`) with its
+//! duration and outcome.
 
-use crate::{
-    AI_NOT_CONFIGURED, AppState, Caller, ai_upstream, authenticate, err, load_ai_config,
-    request_token, unix_millis,
-};
+use crate::{AppState, Caller, ai_upstream, auth, authenticate, err, request_token, unix_millis};
 use axum::{
     Json,
     body::Body,
@@ -47,7 +75,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jm_contracts::{AiChatRequest, ApiError, AppManifest, permission_granted, valid_project_id};
-use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, Value, function::Opt};
+use rquickjs::{
+    Context, Ctx, Exception, Function, Module, Object, Runtime, Value,
+    function::Opt,
+    loader::{Loader, Resolver},
+};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -90,9 +122,44 @@ pub(crate) async fn fn_auth(State(state): State<AppState>, req: Request, next: N
         ["api", "projects", project, "fn", ..] => *project,
         _ => return err(StatusCode::NOT_FOUND, "not found").into_response(),
     };
+    // Manifest-declared public function prefixes (webhook
+    // receivers): no capability token, the handler authenticates
+    // the caller itself (e.g. bitable inbound per-base token).
+    // Only waives the token gate when no token was presented at
+    // all; a presented token is still fully checked below.
+    if request_token(&req).is_none() {
+        let fn_path = segments[4..].join("/");
+        let public = state
+            .effective_manifests()
+            .iter()
+            .find(|m| m.id == project)
+            .is_some_and(|m| {
+                permission_granted(&m.permissions, "functions")
+                    && m.public_functions
+                        .iter()
+                        .any(|p| !p.is_empty() && fn_path.starts_with(p.trim_start_matches('/')))
+            });
+        if public {
+            return next.run(req).await;
+        }
+    }
     let Some(token) = request_token(&req) else {
         return err(StatusCode::UNAUTHORIZED, "missing capability token").into_response();
     };
+    // API key with `functions` scope (bypasses require_auth).
+    match crate::apikeys::authenticate_key(&state, &token) {
+        crate::apikeys::KeyAuth::Ok(info) => {
+            return match crate::apikeys::authorize_project_key(&state, &info, project, "functions")
+            {
+                Ok(()) => next.run(req).await,
+                Err(e) => e.into_response(),
+            };
+        }
+        crate::apikeys::KeyAuth::Invalid(msg) => {
+            return err(StatusCode::UNAUTHORIZED, msg).into_response();
+        }
+        crate::apikeys::KeyAuth::NotAKey => {}
+    }
     match authenticate(&state, &token) {
         Caller::Master => next.run(req).await,
         Caller::App(m) if m.id != project => err(
@@ -105,7 +172,14 @@ pub(crate) async fn fn_auth(State(state): State<AppState>, req: Request, next: N
             "permission functions not declared in app manifest",
         )
         .into_response(),
-        Caller::App(_) => next.run(req).await,
+        Caller::App(_) => {
+            // require_auth projects: a logged-in end user must
+            // accompany the app token (master bypasses above).
+            if let Err(e) = auth::enforce_user(&state, project, req.headers()) {
+                return e.into_response();
+            }
+            next.run(req).await
+        }
         Caller::Invalid => err(StatusCode::UNAUTHORIZED, "invalid token").into_response(),
     }
 }
@@ -129,7 +203,11 @@ pub(crate) async fn fn_dispatch(
     }
     // Functions belong to an app: the manifest must exist and
     // declare `functions`, even for the master token / --no-auth.
-    let Some(manifest) = state.effective_manifests().into_iter().find(|m| m.id == project) else {
+    let Some(manifest) = state
+        .effective_manifests()
+        .into_iter()
+        .find(|m| m.id == project)
+    else {
         return err(StatusCode::NOT_FOUND, "app not found").into_response();
     };
     if !permission_granted(&manifest.permissions, "functions") {
@@ -150,6 +228,9 @@ pub(crate) async fn fn_dispatch(
                 .map(|v| (k.as_str().to_ascii_lowercase(), v.to_string()))
         })
         .collect();
+    // Current end user (if any) for `base.user`; fn_auth has
+    // already enforced require_auth before we get here.
+    let user = auth::session_user(&state, &project, req.headers());
     let content_type = headers
         .iter()
         .find(|(k, _)| k == "content-type")
@@ -172,7 +253,7 @@ pub(crate) async fn fn_dispatch(
     // QuickJS is blocking; run it off the async runtime. A fresh
     // runtime+context per request gives isolation and hot reload.
     let result =
-        tokio::task::spawn_blocking(move || run_function(&state, &manifest, &request)).await;
+        tokio::task::spawn_blocking(move || run_function(&state, &manifest, &request, user)).await;
     let (status, content_type, body) = match result {
         Ok(r) => r,
         Err(e) => (
@@ -248,32 +329,10 @@ fn load_sources(
         }
     }
     files.sort();
-    let mut cache = state.fn_cache.lock().expect("fn cache mutex");
     let mut out = Vec::new();
     for path in files {
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let len = meta.len();
-        if let Some((cached_mtime, cached_len, source)) = cache.get(&path) {
-            if *cached_mtime == mtime && *cached_len == len {
-                out.push((
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    source.clone(),
-                ));
-                continue;
-            }
-        }
-        let source = std::fs::read_to_string(&path).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("cannot read {}: {e}", path.display()),
-            )
-        })?;
-        cache.insert(path.clone(), (mtime, len, source.clone()));
+        let source =
+            read_cached(state, &path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         out.push((
             path.file_name()
                 .unwrap_or_default()
@@ -283,6 +342,230 @@ fn load_sources(
         ));
     }
     Ok(out)
+}
+
+/// Read one function source file through the mtime+len cache.
+/// Shared by entry files and imported lib modules, so editing
+/// either hot-reloads on the next invocation.
+fn read_cached(state: &AppState, path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let len = meta.len();
+    let mut cache = state.fn_cache.lock().expect("fn cache mutex");
+    if let Some((cached_mtime, cached_len, source)) = cache.get(path) {
+        if *cached_mtime == mtime && *cached_len == len {
+            return Ok(source.clone());
+        }
+    }
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    cache.insert(path.to_path_buf(), (mtime, len, source.clone()));
+    Ok(source)
+}
+
+/// Resolve an import specifier to a normalized path relative to
+/// the app's `functions/` dir (forward slashes, `.js` suffix).
+/// Only `./`, `../` (staying inside `functions/`) and the `lib/`
+/// shorthand are allowed; absolute paths, bare package names,
+/// URLs and traversal out of `functions/` are rejected.
+fn normalize_module(base: &str, name: &str) -> Result<String, String> {
+    if name.is_empty() || name.contains('\\') || name.contains('\0') || name.contains("://") {
+        return Err(format!("invalid module specifier {name:?}"));
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    let rest = if let Some(lib) = name.strip_prefix("lib/") {
+        segments.push("lib");
+        lib
+    } else if name.starts_with("./") || name.starts_with("../") {
+        // Relative to the importing module's directory.
+        if let Some((dir, _)) = base.rsplit_once('/') {
+            segments.extend(dir.split('/').filter(|s| !s.is_empty()));
+        }
+        name
+    } else {
+        return Err(format!(
+            "module {name:?} not allowed: use a relative import (./lib/util.js) \
+             or the lib/ shorthand inside functions/"
+        ));
+    };
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if segments.pop().is_none() {
+                    return Err(format!(
+                        "module {name:?} escapes the app functions/ directory"
+                    ));
+                }
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut joined = segments.join("/");
+    if joined.is_empty() {
+        return Err(format!("invalid module specifier {name:?}"));
+    }
+    if !joined.ends_with(".js") {
+        if joined.rsplit('/').next().is_some_and(|f| f.contains('.')) {
+            return Err(format!("module {name:?}: only .js modules can be imported"));
+        }
+        joined.push_str(".js");
+    }
+    Ok(joined)
+}
+
+/// Static import specifiers in one source file: line-anchored
+/// `import ... from "x"`, `import "x"`, `export ... from "x"`.
+/// (Dynamic `import()` is resolved by the loader at run time and
+/// still confined by `normalize_module`.)
+fn scan_imports(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let line = line.trim_start();
+        let rest = if let Some(r) = line.strip_prefix("import") {
+            r
+        } else if let Some(r) = line.strip_prefix("export") {
+            r
+        } else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+            continue; // e.g. `important = ...`
+        }
+        // Find the quoted specifier: after `from`, or the bare
+        // side-effect import's own string.
+        let spec = match rest.rfind("from") {
+            Some(i) => rest[i + 4..].trim_start(),
+            None if line.starts_with("import") => rest.trim_start(),
+            None => continue,
+        };
+        let mut chars = spec.chars();
+        if let Some(quote @ ('"' | '\'')) = chars.next() {
+            if let Some(end) = chars.as_str().find(quote) {
+                out.push(chars.as_str()[..end].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Does this entry file use ES module syntax? Files that don't
+/// keep legacy script evaluation (sloppy mode, shared globals).
+fn is_module_source(source: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim_start();
+        ["import", "export"].iter().any(|kw| {
+            line.strip_prefix(kw).is_some_and(|rest| {
+                rest.starts_with(|c: char| {
+                    c.is_whitespace() || c == '"' || c == '\'' || c == '{' || c == '*'
+                })
+            })
+        })
+    })
+}
+
+/// Walk the static import graph from the entry files and reject
+/// cycles with the full chain, instead of QuickJS's silently
+/// half-initialized live bindings. Also surfaces unresolvable
+/// specifiers before any code runs.
+fn check_import_graph(
+    state: &AppState,
+    app_id: &str,
+    entries: &[(String, String)],
+) -> Result<(), String> {
+    fn visit(
+        state: &AppState,
+        app_id: &str,
+        node: &str,
+        source: &str,
+        stack: &mut Vec<String>,
+        done: &mut std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        if done.contains(node) {
+            return Ok(());
+        }
+        if let Some(i) = stack.iter().position(|n| n == node) {
+            let mut cycle = stack[i..].to_vec();
+            cycle.push(node.to_string());
+            return Err(format!("circular module import: {}", cycle.join(" -> ")));
+        }
+        stack.push(node.to_string());
+        for spec in scan_imports(source) {
+            let target = normalize_module(node, &spec).map_err(|e| format!("{node}: {e}"))?;
+            if !done.contains(&target) {
+                let path = state.apps_dir.join(app_id).join("functions").join(&target);
+                let dep_source = read_cached(state, &path).map_err(|_| {
+                    format!("{node}: cannot resolve module {spec:?} (functions/{target} not found)")
+                })?;
+                visit(state, app_id, &target, &dep_source, stack, done)?;
+            }
+        }
+        stack.pop();
+        done.insert(node.to_string());
+        Ok(())
+    }
+    let mut done = std::collections::HashSet::new();
+    for (name, source) in entries {
+        if is_module_source(source) {
+            visit(state, app_id, name, source, &mut Vec::new(), &mut done)?;
+        }
+    }
+    Ok(())
+}
+
+struct FnResolver;
+
+impl Resolver for FnResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        normalize_module(base, name)
+            .map_err(|msg| rquickjs::Error::new_resolving_message(base, name, msg))
+    }
+}
+
+/// Loads modules from the app's `functions/` dir only. The
+/// canonicalized target must stay inside the canonicalized
+/// functions dir, so symlinks cannot smuggle outside files in.
+struct FnLoader {
+    state: AppState,
+    app_id: String,
+}
+
+impl Loader for FnLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<rquickjs::loader::ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        let fail = |msg: String| rquickjs::Error::new_loading_message(name, msg);
+        // Defense in depth: the resolver already normalized, but
+        // never trust a name that reaches the loader directly.
+        let normalized = normalize_module("", &format!("./{name}")).map_err(fail)?;
+        if normalized != name {
+            return Err(fail(format!("module {name:?} is not normalized")));
+        }
+        let dir = self.state.apps_dir.join(&self.app_id).join("functions");
+        let path = dir.join(name);
+        let canon_dir = dir
+            .canonicalize()
+            .map_err(|e| fail(format!("functions dir unavailable: {e}")))?;
+        let canon_path = path
+            .canonicalize()
+            .map_err(|_| fail(format!("module functions/{name} not found")))?;
+        if !canon_path.starts_with(&canon_dir) {
+            return Err(fail(format!(
+                "module {name:?} escapes the app functions/ directory"
+            )));
+        }
+        let source = read_cached(&self.state, &path).map_err(fail)?;
+        Module::declare(ctx.clone(), name, source)
+    }
 }
 
 struct Route<'js> {
@@ -312,6 +595,9 @@ fn match_pattern(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
 struct FnEnv {
     state: AppState,
     manifest: AppManifest,
+    /// Logged-in end user for HTTP invocations (`base.user`);
+    /// None for scheduled jobs and anonymous calls.
+    user: Option<auth::UserInfo>,
     /// base.log lines, captured for job run records.
     logs: std::sync::Mutex<Vec<String>>,
 }
@@ -333,7 +619,7 @@ impl FnEnv {
     ) -> Result<T, String> {
         self.state
             .with_db(&self.manifest.id, f)
-            .map_err(|(_, Json(ApiError { error }))| error)
+            .map_err(|(_, Json(ApiError { error, .. }))| error)
     }
 }
 
@@ -370,11 +656,13 @@ pub(crate) fn run_scheduled_function(
     let env = Arc::new(FnEnv {
         state: state.clone(),
         manifest: manifest.clone(),
+        user: None,
         logs: std::sync::Mutex::new(Vec::new()),
     });
+    let started = Instant::now();
     let outcome = with_sandbox(&env, |ctx, routes, schedules| {
         install_base(ctx, &env, routes, schedules)?;
-        eval_sources(ctx, &sources)?;
+        eval_sources(ctx, &env, &sources)?;
         let schedules = schedules.borrow();
         let Some(handler) = schedules.iter().find(|(n, _)| n == name).map(|(_, h)| h) else {
             let known: Vec<&str> = schedules.iter().map(|(n, _)| n.as_str()).collect();
@@ -398,10 +686,51 @@ pub(crate) fn run_scheduled_function(
         }
     });
     let logs = env.logs.lock().expect("log mutex").clone();
+    emit_execution_log(
+        &env,
+        "schedule",
+        name,
+        outcome.is_ok(),
+        started.elapsed(),
+        outcome.as_ref().err().map(String::as_str),
+    );
     match outcome {
         Ok(result) => Ok(ScheduledOutcome { result, logs }),
         Err(msg) => Err((msg, logs)),
     }
+}
+
+/// One unified-log row per function execution (HTTP route or
+/// scheduled handler) with duration and outcome, so Console's
+/// log page can answer "which functions ran, how long, did they
+/// fail" without grepping stderr. `base.log` lines are separate.
+fn emit_execution_log(
+    env: &FnEnv,
+    kind: &str,
+    detail: &str,
+    ok: bool,
+    elapsed: Duration,
+    error: Option<&str>,
+) {
+    crate::logs::emit(
+        &env.state,
+        if ok { "info" } else { "error" },
+        "function",
+        Some(&env.manifest.id),
+        format!(
+            "{kind} {detail} {} in {}ms{}",
+            if ok { "ok" } else { "failed" },
+            elapsed.as_millis(),
+            error.map(|e| format!(": {e}")).unwrap_or_default()
+        ),
+        serde_json::json!({
+            "app": env.manifest.id,
+            "kind": kind,
+            "detail": detail,
+            "ok": ok,
+            "duration_ms": elapsed.as_millis() as u64,
+        }),
+    );
 }
 
 type Routes<'js> = Rc<RefCell<Vec<Route<'js>>>>;
@@ -431,6 +760,14 @@ fn with_sandbox<T>(
             }
         })));
     }
+    // Shared-module loader, confined to this app's functions/.
+    runtime.set_loader(
+        FnResolver,
+        FnLoader {
+            state: env.state.clone(),
+            app_id: env.manifest.id.clone(),
+        },
+    );
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     let result = context.with(|ctx| -> Result<T, String> {
         let routes: Routes = Rc::new(RefCell::new(Vec::new()));
@@ -449,14 +786,27 @@ fn with_sandbox<T>(
             fn_timeout().as_millis()
         ));
     }
-    let _ = env;
     result
 }
 
-fn eval_sources(ctx: &Ctx<'_>, sources: &[(String, String)]) -> Result<(), String> {
+fn eval_sources(
+    ctx: &Ctx<'_>,
+    env: &Arc<FnEnv>,
+    sources: &[(String, String)],
+) -> Result<(), String> {
+    check_import_graph(&env.state, &env.manifest.id, sources)?;
     for (name, source) in sources {
-        ctx.eval::<Value, _>(source.as_str())
-            .map_err(|e| format!("{name}: {}", js_error(ctx, e)))?;
+        if is_module_source(source) {
+            // ES module: imports resolve through FnLoader. The
+            // returned promise settles once top-level code (incl.
+            // any top-level await) has run and routes registered.
+            Module::evaluate(ctx.clone(), name.as_str(), source.as_str())
+                .and_then(|promise| promise.finish::<()>())
+                .map_err(|e| format!("{name}: {}", js_error(ctx, e)))?;
+        } else {
+            ctx.eval::<Value, _>(source.as_str())
+                .map_err(|e| format!("{name}: {}", js_error(ctx, e)))?;
+        }
     }
     Ok(())
 }
@@ -465,6 +815,7 @@ fn run_function(
     state: &AppState,
     manifest: &AppManifest,
     request: &FnRequest,
+    user: Option<auth::UserInfo>,
 ) -> (StatusCode, String, String) {
     let sources = match load_sources(state, &manifest.id) {
         Ok(s) => s,
@@ -479,15 +830,34 @@ fn run_function(
     let env = Arc::new(FnEnv {
         state: state.clone(),
         manifest: manifest.clone(),
+        user,
         logs: std::sync::Mutex::new(Vec::new()),
     });
+    let started = Instant::now();
     let result = with_sandbox(&env, |ctx, routes, schedules| {
         run_in_context(ctx, &env, routes, schedules, &sources, request)
     });
+    let detail = format!("{} {}", request.method, request.path);
     match result {
-        Ok(r) => r,
-        Err(msg) if msg.contains("timed out") => json_error(StatusCode::GATEWAY_TIMEOUT, &msg),
-        Err(msg) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        Ok(r) => {
+            emit_execution_log(
+                &env,
+                "http",
+                &format!("{detail} -> {}", r.0.as_u16()),
+                r.0.as_u16() < 500,
+                started.elapsed(),
+                None,
+            );
+            r
+        }
+        Err(msg) => {
+            emit_execution_log(&env, "http", &detail, false, started.elapsed(), Some(&msg));
+            if msg.contains("timed out") {
+                json_error(StatusCode::GATEWAY_TIMEOUT, &msg)
+            } else {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg)
+            }
+        }
     }
 }
 
@@ -500,7 +870,7 @@ fn run_in_context<'js>(
     request: &FnRequest,
 ) -> Result<(StatusCode, String, String), String> {
     install_base(ctx, env, routes, schedules)?;
-    eval_sources(ctx, sources)?;
+    eval_sources(ctx, env, sources)?;
     let routes = routes.borrow();
     let mut path_matched = false;
     for route in routes.iter() {
@@ -672,6 +1042,26 @@ fn install_base<'js>(
         .map_err(|e| js_error(ctx, e))?;
     base.set("project", env.manifest.id.as_str())
         .map_err(|e| js_error(ctx, e))?;
+    // base.user: the logged-in end user {id, email, role} or
+    // null (anonymous call, or scheduled job). Functions that
+    // need per-user authorization check this themselves; the
+    // require_auth gate only guarantees someone is logged in.
+    match &env.user {
+        Some(u) => {
+            let user_obj = Object::new(ctx.clone()).map_err(|e| js_error(ctx, e))?;
+            user_obj
+                .set("id", u.id.as_str())
+                .map_err(|e| js_error(ctx, e))?;
+            user_obj
+                .set("email", u.email.as_str())
+                .map_err(|e| js_error(ctx, e))?;
+            user_obj
+                .set("role", u.role.as_str())
+                .map_err(|e| js_error(ctx, e))?;
+            set(&base, "user", user_obj.into())?;
+        }
+        None => set(&base, "user", Value::new_null(ctx.clone()))?,
+    }
 
     // base.route(method, pattern, handler)
     {
@@ -729,6 +1119,14 @@ fn install_base<'js>(
                     .collect();
                 let line = parts.join(" ");
                 eprintln!("[fn {app_id}] {line}");
+                crate::logs::emit(
+                    &log_env.state,
+                    "info",
+                    "function",
+                    Some(&app_id),
+                    line.clone(),
+                    serde_json::json!({ "app": app_id }),
+                );
                 if let Ok(mut logs) = log_env.logs.lock() {
                     if logs.len() < 200 {
                         logs.push(line.chars().take(2000).collect());
@@ -802,15 +1200,11 @@ fn install_base<'js>(
                     Ok(None) => "null".to_string(),
                     Err(m) => return throw(&ctx, &m),
                 };
-                match e2.db(|conn| {
-                    conn.execute(
-                        "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                         ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = unixepoch()",
-                        rusqlite::params![key, raw],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(())
-                }) {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+                match crate::kv_set(&e2.state, &e2.manifest.id, &key, &parsed, None)
+                    .map_err(|e| e.1.0.error)
+                {
                     Ok(()) => Ok(()),
                     Err(m) => throw(&ctx, &m),
                 }
@@ -825,11 +1219,10 @@ fn install_base<'js>(
                 if let Err(m) = e3.require("data.kv") {
                     return throw(&ctx, &m);
                 }
-                match e3.db(|conn| {
-                    conn.execute("DELETE FROM kv WHERE key = ?1", [&key])
-                        .map_err(|e| e.to_string())
-                }) {
-                    Ok(n) => Ok(n > 0),
+                match crate::kv_remove(&e3.state, &e3.manifest.id, &key, None)
+                    .map_err(|e| e.1.0.error)
+                {
+                    Ok(n) => Ok(n),
                     Err(m) => throw(&ctx, &m),
                 }
             },
@@ -870,7 +1263,7 @@ fn install_base<'js>(
         set(&base, "kv", kv.into())?;
     }
 
-    // base.collection(name).list/get/put/create/delete
+    // base.collection(name).list/get/put/create/delete/query/search
     // (permission: data.collections)
     {
         let env = env.clone();
@@ -1000,6 +1393,85 @@ fn install_base<'js>(
                     )?,
                 )?;
                 let e = env.clone();
+                let n = name.clone();
+                obj.set(
+                    "query",
+                    Function::new(
+                        ctx.clone(),
+                        move |ctx: Ctx<'js>,
+                              opts: Opt<Value<'js>>|
+                              -> rquickjs::Result<Value<'js>> {
+                            if let Err(m) = e.require("data.collections") {
+                                return throw(&ctx, &m);
+                            }
+                            let raw = match opts.0 {
+                                Some(v) => match stringify(&ctx, &v) {
+                                    Ok(Some(s)) => s,
+                                    _ => return throw(&ctx, "query options must be JSON"),
+                                },
+                                None => "{}".to_string(),
+                            };
+                            let req: crate::query::QueryRequest = match serde_json::from_str(&raw) {
+                                Ok(r) => r,
+                                Err(err) => return throw(&ctx, &format!("invalid query: {err}")),
+                            };
+                            match e.db(|conn| crate::query::run_query(conn, &n, &req)) {
+                                Ok(out) => parse_json(
+                                    &ctx,
+                                    &serde_json::json!({
+                                        "documents": out.documents,
+                                        "count": out.count,
+                                    })
+                                    .to_string(),
+                                )
+                                .map_err(|m| Exception::throw_message(&ctx, &m)),
+                                Err(m) => throw(&ctx, &m),
+                            }
+                        },
+                    )?,
+                )?;
+                let e = env.clone();
+                let n = name.clone();
+                obj.set(
+                    "search",
+                    Function::new(
+                        ctx.clone(),
+                        move |ctx: Ctx<'js>,
+                              q: String,
+                              opts: Opt<Value<'js>>|
+                              -> rquickjs::Result<Value<'js>> {
+                            if let Err(m) = e.require("data.collections") {
+                                return throw(&ctx, &m);
+                            }
+                            let mut req = crate::query::SearchRequest {
+                                q,
+                                limit: None,
+                                offset: None,
+                            };
+                            if let Some(v) = opts.0 {
+                                if let Ok(Some(raw)) = stringify(&ctx, &v) {
+                                    let parsed: serde_json::Value =
+                                        serde_json::from_str(&raw).unwrap_or_default();
+                                    req.limit = parsed.get("limit").and_then(|x| x.as_i64());
+                                    req.offset = parsed.get("offset").and_then(|x| x.as_i64());
+                                }
+                            }
+                            match e.db(|conn| crate::query::run_search(conn, &n, &req)) {
+                                Ok(out) => parse_json(
+                                    &ctx,
+                                    &serde_json::json!({
+                                        "documents": out.documents,
+                                        "count": out.count,
+                                    })
+                                    .to_string(),
+                                )
+                                .map_err(|m| Exception::throw_message(&ctx, &m)),
+                                Err(m) => throw(&ctx, &m),
+                            }
+                        },
+                    )?,
+                )?;
+                let e = env.clone();
                 let n = name;
                 obj.set(
                     "delete",
@@ -1009,14 +1481,10 @@ fn install_base<'js>(
                             if let Err(m) = e.require("data.collections") {
                                 return throw(&ctx, &m);
                             }
-                            match e.db(|conn| {
-                                conn.execute(
-                                    "DELETE FROM documents WHERE collection = ?1 AND id = ?2",
-                                    rusqlite::params![n, id],
-                                )
-                                .map_err(|e| e.to_string())
-                            }) {
-                                Ok(n) => Ok(n > 0),
+                            match crate::remove_doc(&e.state, &e.manifest.id, &n, &id, None)
+                                .map_err(|e| e.1.0.error)
+                            {
+                                Ok(n) => Ok(n),
                                 Err(m) => throw(&ctx, &m),
                             }
                         },
@@ -1063,28 +1531,162 @@ fn install_base<'js>(
                                 .or_else(|| v.get("max_tokens"))
                                 .and_then(|t| t.as_u64())
                                 .map(|t| t as u32);
+                            req.profile = v
+                                .get("profile")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_string);
                         }
                     }
                 }
-                let Some(cfg) = load_ai_config(&env.state.data_dir) else {
-                    return throw(&ctx, AI_NOT_CONFIGURED);
+                let caller = crate::ai::AiCaller::App {
+                    id: env.manifest.id.clone(),
+                    ai_profiles: env.manifest.ai_profiles.clone(),
                 };
+                let profile =
+                    match crate::ai::resolve_profile(&env.state, &caller, req.profile.as_deref()) {
+                        Ok(p) => p,
+                        Err((_, e)) => return throw(&ctx, &e.0.error),
+                    };
+                let prompt_text = req
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let payload = serde_json::json!({
-                    "model": cfg.model,
+                    "model": profile.cfg.model,
                     "messages": req.messages,
                     "temperature": req.temperature.unwrap_or(0.3),
                     "max_tokens": req.max_tokens.unwrap_or(1024),
                     "stream": false,
                 });
-                match ai_upstream(&cfg, &payload) {
-                    Ok(content) => Ok(content),
-                    Err((_, msg)) => throw(&ctx, &msg),
+                let started = std::time::Instant::now();
+                let result = ai_upstream(&profile.cfg, &payload);
+                let latency_ms = started.elapsed().as_millis() as i64;
+                match result {
+                    Ok(up) => {
+                        crate::ai::record_usage(
+                            &env.state,
+                            &crate::ai::UsageRecord {
+                                caller: &caller,
+                                profile: &profile.name,
+                                model: &profile.cfg.model,
+                                stream: false,
+                                ok: true,
+                                error: "",
+                                usage: up.usage.unwrap_or(crate::ai::TokenUsage {
+                                    prompt: crate::ai::estimate_tokens(&prompt_text),
+                                    completion: crate::ai::estimate_tokens(&up.content),
+                                    from_upstream: false,
+                                }),
+                                latency_ms,
+                            },
+                        );
+                        Ok(up.content)
+                    }
+                    Err((_, msg)) => {
+                        crate::ai::record_usage(
+                            &env.state,
+                            &crate::ai::UsageRecord {
+                                caller: &caller,
+                                profile: &profile.name,
+                                model: &profile.cfg.model,
+                                stream: false,
+                                ok: false,
+                                error: &msg,
+                                usage: crate::ai::TokenUsage::default(),
+                                latency_ms,
+                            },
+                        );
+                        throw(&ctx, &msg)
+                    }
                 }
             },
         )
         .map_err(|e| js_error(ctx, e))?;
         set(&ai, "chat", func(chat))?;
         set(&base, "ai", ai.into())?;
+    }
+
+    // base.mail.send({to, subject, text?, html?, vars?})
+    // (permission: mail.send). Synchronous like base.ai.chat;
+    // unconfigured SMTP throws the explicit setup hint.
+    {
+        let mail = Object::new(ctx.clone()).map_err(|e| js_error(ctx, e))?;
+        let env = env.clone();
+        let send = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, opts: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                if let Err(m) = env.require("mail.send") {
+                    return throw(&ctx, &m);
+                }
+                let raw = match stringify(&ctx, &opts) {
+                    Ok(Some(s)) => s,
+                    _ => return throw(&ctx, "base.mail.send 参数须为对象"),
+                };
+                let req: serde_json::Value = match serde_json::from_str(&raw) {
+                    Ok(v) => v,
+                    Err(e) => return throw(&ctx, &format!("invalid mail options: {e}")),
+                };
+                let mail_req = match crate::messaging::parse_mail_request(&req) {
+                    Ok(m) => m,
+                    Err(e) => return throw(&ctx, &e),
+                };
+                match crate::messaging::send_mail_logged(&env.state, &env.manifest.id, &mail_req) {
+                    Ok(id) => parse_json(
+                        &ctx,
+                        &serde_json::json!({ "ok": true, "id": id }).to_string(),
+                    )
+                    .map_err(|m| Exception::throw_message(&ctx, &m)),
+                    Err((_, msg, _)) => throw(&ctx, &msg),
+                }
+            },
+        )
+        .map_err(|e| js_error(ctx, e))?;
+        set(&mail, "send", func(send))?;
+        set(&base, "mail", mail.into())?;
+    }
+
+    // base.webhook.trigger(url, payload, event?) (permission:
+    // webhooks). Same signed/retried/SSRF-checked pipeline as the
+    // HTTP trigger; private targets refused. Synchronous, waits
+    // for the first attempt so automation rules log truthfully.
+    {
+        let webhook = Object::new(ctx.clone()).map_err(|e| js_error(ctx, e))?;
+        let env = env.clone();
+        let trigger = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  url: String,
+                  payload: Opt<Value<'js>>,
+                  event: Opt<String>|
+                  -> rquickjs::Result<Value<'js>> {
+                if let Err(m) = env.require("webhooks") {
+                    return throw(&ctx, &m);
+                }
+                let payload_json = match &payload.0 {
+                    Some(v) => match stringify(&ctx, v) {
+                        Ok(Some(s)) => serde_json::from_str(&s).unwrap_or(serde_json::Value::Null),
+                        _ => serde_json::Value::Null,
+                    },
+                    None => serde_json::json!({}),
+                };
+                match crate::messaging::trigger_blocking(
+                    &env.state,
+                    &env.manifest.id,
+                    &url,
+                    payload_json,
+                    event.0.as_deref().unwrap_or(""),
+                ) {
+                    Ok(v) => parse_json(&ctx, &v.to_string())
+                        .map_err(|m| Exception::throw_message(&ctx, &m)),
+                    Err(m) => throw(&ctx, &m),
+                }
+            },
+        )
+        .map_err(|e| js_error(ctx, e))?;
+        set(&webhook, "trigger", func(trigger))?;
+        set(&base, "webhook", webhook.into())?;
     }
 
     // base.fetch(url, opts?) — only manifest fetch_hosts.
@@ -1107,6 +1709,44 @@ fn install_base<'js>(
         set(&base, "fetch", func(f))?;
     }
 
+    // base.fetchStream(url, opts?, onChunk) — streaming twin of
+    // base.fetch: onChunk(text, index) per chunk, in order;
+    // returns {status, bytes, chunks, truncated}. Same allowlist
+    // / no-redirect / timeout; opts.maxBytes caps the body.
+    {
+        let env = env.clone();
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  url: String,
+                  opts: Opt<Value<'js>>,
+                  on_chunk: Opt<Function<'js>>|
+                  -> rquickjs::Result<Value<'js>> {
+                // Allow fetchStream(url, onChunk) with opts omitted.
+                let (opts, on_chunk) = match (opts.0, on_chunk.0) {
+                    (Some(v), None) if v.is_function() => {
+                        use rquickjs::FromJs as _;
+                        (None, Function::from_js(&ctx, v).ok())
+                    }
+                    (o, c) => (o, c),
+                };
+                let Some(on_chunk) = on_chunk else {
+                    return throw(
+                        &ctx,
+                        "base.fetchStream(url, opts?, onChunk) needs an onChunk callback",
+                    );
+                };
+                match controlled_fetch_stream(&env, &url, &ctx, opts.as_ref(), &on_chunk) {
+                    Ok(v) => parse_json(&ctx, &v.to_string())
+                        .map_err(|m| Exception::throw_message(&ctx, &m)),
+                    Err(m) => throw(&ctx, &m),
+                }
+            },
+        )
+        .map_err(|e| js_error(ctx, e))?;
+        set(&base, "fetchStream", func(f))?;
+    }
+
     ctx.globals()
         .set("base", base)
         .map_err(|e| js_error(ctx, e))?;
@@ -1114,27 +1754,22 @@ fn install_base<'js>(
 }
 
 fn upsert(env: &FnEnv, collection: &str, id: &str, raw: &str) -> Result<(), String> {
-    env.db(|conn| {
-        conn.execute(
-            "INSERT INTO documents (collection, id, doc) VALUES (?1, ?2, ?3)
-             ON CONFLICT(collection, id) DO UPDATE SET doc = ?3, updated_at = unixepoch()",
-            rusqlite::params![collection, id, raw],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })
+    let document: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    crate::upsert_doc(&env.state, &env.manifest.id, collection, id, &document)
+        .map_err(|e| e.1.0.error)
 }
 
-/// Synchronous outbound fetch, gated by the manifest `fetch_hosts`
-/// allowlist (exact host, or host:port). Redirects are not
-/// followed, so a whitelisted host cannot bounce the call to an
-/// undeclared one. 5s timeout, 1 MiB response cap.
-fn controlled_fetch<'js>(
+/// Validate + issue an outbound fetch gated by the manifest
+/// `fetch_hosts` allowlist (exact host, or host:port). Redirects
+/// are not followed, so a whitelisted host cannot bounce the
+/// call to an undeclared one. 5s global timeout. Returns the
+/// status, the live response (body unread), and parsed opts.
+fn fetch_open<'js>(
     env: &FnEnv,
     url: &str,
     ctx: &Ctx<'js>,
     opts: Option<&Value<'js>>,
-) -> Result<serde_json::Value, String> {
+) -> Result<(u16, ureq::http::Response<ureq::Body>, serde_json::Value), String> {
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| "fetch url must be http(s)://...".to_string())?;
@@ -1165,9 +1800,11 @@ fn controlled_fetch<'js>(
     let mut method = "GET".to_string();
     let mut body: Option<String> = None;
     let mut headers: Vec<(String, String)> = Vec::new();
+    let mut opts_json = serde_json::Value::Null;
     if let Some(opts) = opts {
         if let Ok(Some(raw)) = stringify(ctx, opts) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                opts_json = v.clone();
                 if let Some(m) = v.get("method").and_then(|m| m.as_str()) {
                     method = m.to_ascii_uppercase();
                 }
@@ -1219,8 +1856,19 @@ fn controlled_fetch<'js>(
         }
         request.send(body.as_deref().unwrap_or(""))
     };
-    let mut resp = result.map_err(|e| format!("fetch failed: {e}"))?;
+    let resp = result.map_err(|e| format!("fetch failed: {e}"))?;
     let status = resp.status().as_u16();
+    Ok((status, resp, opts_json))
+}
+
+/// `base.fetch`: whole body, 1 MiB cap.
+fn controlled_fetch<'js>(
+    env: &FnEnv,
+    url: &str,
+    ctx: &Ctx<'js>,
+    opts: Option<&Value<'js>>,
+) -> Result<serde_json::Value, String> {
+    let (status, mut resp, _) = fetch_open(env, url, ctx, opts)?;
     let text = resp
         .body_mut()
         .with_config()
@@ -1229,6 +1877,112 @@ fn controlled_fetch<'js>(
         .map_err(|e| format!("fetch response read failed: {e}"))?;
     let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null);
     Ok(serde_json::json!({ "status": status, "text": text, "json": json }))
+}
+
+const FETCH_STREAM_DEFAULT_MAX: u64 = 1024 * 1024;
+const FETCH_STREAM_HARD_MAX: u64 = 16 * 1024 * 1024;
+
+/// Decode as much UTF-8 as possible, holding an incomplete
+/// trailing sequence in `carry` for the next chunk so multi-byte
+/// characters split across chunks survive.
+fn decode_chunk(carry: &mut Vec<u8>, chunk: &[u8], last: bool) -> String {
+    carry.extend_from_slice(chunk);
+    match std::str::from_utf8(carry) {
+        Ok(s) => {
+            let out = s.to_string();
+            carry.clear();
+            out
+        }
+        Err(e) => {
+            let valid = e.valid_up_to();
+            let out = String::from_utf8_lossy(&carry[..valid]).into_owned();
+            if last || e.error_len().is_some() {
+                // Genuinely invalid bytes (or final flush): lossy.
+                let rest = String::from_utf8_lossy(&carry[valid..]).into_owned();
+                carry.clear();
+                out + &rest
+            } else {
+                carry.drain(..valid);
+                out
+            }
+        }
+    }
+}
+
+/// `base.fetchStream`: read the body in chunks, invoking
+/// `onChunk(text, index)` in order. `opts.maxBytes` (default
+/// 1 MiB, hard max 16 MiB) caps delivered bytes; exceeding it
+/// stops the read with `truncated: true`. `opts.chunkBytes`
+/// (1..=64 KiB, default 16 KiB) sizes each read/callback.
+fn controlled_fetch_stream<'js>(
+    env: &FnEnv,
+    url: &str,
+    ctx: &Ctx<'js>,
+    opts: Option<&Value<'js>>,
+    on_chunk: &Function<'js>,
+) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    let (status, mut resp, opts_json) = fetch_open(env, url, ctx, opts)?;
+    let max_bytes = opts_json
+        .get("maxBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(FETCH_STREAM_DEFAULT_MAX)
+        .clamp(1, FETCH_STREAM_HARD_MAX);
+    let chunk_bytes = opts_json
+        .get("chunkBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16 * 1024)
+        .clamp(1, 64 * 1024) as usize;
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = vec![0u8; chunk_bytes];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut delivered: u64 = 0;
+    let mut chunks: u64 = 0;
+    let mut truncated = false;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("fetch response read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(delivered);
+        let take = (n as u64).min(remaining) as usize;
+        if take > 0 {
+            let text = decode_chunk(&mut carry, &buf[..take], false);
+            on_chunk
+                .call::<_, Value>((text, chunks))
+                .map_err(|e| format!("fetchStream onChunk failed: {}", js_error(ctx, e)))?;
+            delivered += take as u64;
+            chunks += 1;
+        }
+        if take < n {
+            truncated = true;
+            break;
+        }
+        if delivered >= max_bytes {
+            // Probe one more byte to report truncation truthfully
+            // when the body ends exactly at the cap.
+            let mut probe = [0u8; 1];
+            truncated = reader.read(&mut probe).map(|m| m > 0).unwrap_or(false);
+            break;
+        }
+    }
+    if !carry.is_empty() && !truncated {
+        let text = decode_chunk(&mut carry, &[], true);
+        if !text.is_empty() {
+            on_chunk
+                .call::<_, Value>((text, chunks))
+                .map_err(|e| format!("fetchStream onChunk failed: {}", js_error(ctx, e)))?;
+            chunks += 1;
+        }
+    }
+    Ok(serde_json::json!({
+        "status": status,
+        "bytes": delivered,
+        "chunks": chunks,
+        "truncated": truncated,
+    }))
 }
 
 use rusqlite::OptionalExtension;
@@ -1245,6 +1999,60 @@ mod tests {
         assert!(match_pattern("/stats", "/other").is_none());
         assert!(match_pattern("/a/:id", "/a").is_none());
         assert!(match_pattern("/a/:id", "/a/x/y").is_none());
+    }
+
+    #[test]
+    fn module_normalization() {
+        assert_eq!(
+            normalize_module("main.js", "./lib/util.js").unwrap(),
+            "lib/util.js"
+        );
+        assert_eq!(
+            normalize_module("main.js", "./lib/util").unwrap(),
+            "lib/util.js"
+        );
+        assert_eq!(normalize_module("lib/a.js", "./b.js").unwrap(), "lib/b.js");
+        assert_eq!(
+            normalize_module("lib/deep/a.js", "../b.js").unwrap(),
+            "lib/b.js"
+        );
+        assert_eq!(
+            normalize_module("main.js", "lib/helper.js").unwrap(),
+            "lib/helper.js"
+        );
+        // Traversal / absolute / bare / non-js all rejected.
+        assert!(normalize_module("main.js", "../secret.js").is_err());
+        assert!(normalize_module("lib/a.js", "../../secret.js").is_err());
+        assert!(normalize_module("main.js", "/etc/passwd.js").is_err());
+        assert!(normalize_module("main.js", "lodash").is_err());
+        assert!(normalize_module("main.js", "https://x.test/a.js").is_err());
+        assert!(normalize_module("main.js", "./data.json").is_err());
+        assert!(normalize_module("main.js", "./lib\\util.js").is_err());
+    }
+
+    #[test]
+    fn import_scanning() {
+        let src = "import { a } from \"./lib/a.js\";\n\
+                   import './side.js';\n\
+                   export { b } from \"lib/b\";\n\
+                   const important = 1;\n\
+                   import def from './c.js';";
+        assert_eq!(
+            scan_imports(src),
+            vec!["./lib/a.js", "./side.js", "lib/b", "./c.js"]
+        );
+        assert!(is_module_source(src));
+        assert!(!is_module_source("base.route('GET','/x',()=>1)"));
+    }
+
+    #[test]
+    fn chunk_decoding_split_multibyte() {
+        let bytes = "中文abc".as_bytes();
+        let mut carry = Vec::new();
+        let a = decode_chunk(&mut carry, &bytes[..2], false);
+        let b = decode_chunk(&mut carry, &bytes[2..], false);
+        assert_eq!(format!("{a}{b}"), "中文abc");
+        assert!(carry.is_empty());
     }
 
     #[test]

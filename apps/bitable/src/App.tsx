@@ -69,6 +69,8 @@ import {
   resetBaseApi,
   saveBaseByIdApi,
   saveFullBase,
+  sendAutomationEmailApi,
+  subscribeBasesRealtime,
   triggerWebhookApi,
   upsertRecordApi,
   type AIStatus,
@@ -171,6 +173,19 @@ export default function App() {
   const [syncState, setSyncState] = useState<'loading' | 'idle' | 'saving' | 'error'>('loading');
   const hydratedRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
+  // Identity (id + updatedAt) of the last document applied from
+  // outside this window (hydrate / realtime / resync). The
+  // autosave effect skips exactly that document: it is already
+  // persisted by its author, writing it back would bump
+  // updatedAt and echo to every other window forever. A plain
+  // boolean flag races when two applies land before the effect
+  // runs; matching the document identity does not.
+  const appliedDocRef = useRef<string | null>(null);
+  const markApplied = useCallback((doc: BitableBase) => {
+    appliedDocRef.current = `${doc.id}\n${doc.updatedAt ?? ''}`;
+  }, []);
+  const baseIdRef = useRef<string>('');
+  baseIdRef.current = base.id;
   const batchAbortRef = useRef<AbortController | null>(null);
   const backendModeRef = useRef<'jmspace'>('jmspace');
 
@@ -280,6 +295,8 @@ export default function App() {
 
       if (cancelled) return;
       if (loadedBase) {
+        // Already persisted server-side; do not autosave it back.
+        markApplied(loadedBase);
         setBase(loadedBase);
         setSyncState('idle');
       } else {
@@ -292,6 +309,38 @@ export default function App() {
     };
   }, []);
 
+  // Realtime: another window/user changed a base -> apply it
+  // here without a manual refresh. Whole-document last-writer-
+  // wins (the storage model); a pending local edit wins over a
+  // remote change arriving mid-edit (it saves right after).
+  useEffect(() => {
+    const unsubscribe = subscribeBasesRealtime(
+      (ev) => {
+        void refreshBaseSummaries();
+        if (!ev.document || ev.doc_id !== baseIdRef.current) return;
+        if (saveTimerRef.current) return; // local edit in flight
+        markApplied(ev.document);
+        setBase(ev.document);
+        showToast('已同步其他窗口的修改');
+      },
+      () => {
+        // Replay gap / project restored: refetch current base.
+        void refreshBaseSummaries();
+        const id = baseIdRef.current;
+        if (!id || saveTimerRef.current) return;
+        fetchBaseByIdApi(id)
+          .then((res) => {
+            if (baseIdRef.current !== id) return;
+            markApplied(res.base);
+            setBase(res.base);
+          })
+          .catch(() => {});
+      }
+    );
+    return unsubscribe;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Keep local cache updated and debounce sync to server backend
   useEffect(() => {
     try {
@@ -302,12 +351,22 @@ export default function App() {
     }
 
     if (!hydratedRef.current) return;
+    if (appliedDocRef.current === `${base.id}\n${base.updatedAt ?? ''}`) {
+      // Document applied from hydrate/realtime/resync; already
+      // persisted by its author, do not save (echo loop).
+      setSyncState('idle');
+      return;
+    }
 
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
     }
     setSyncState('saving');
     saveTimerRef.current = window.setTimeout(() => {
+      // Clear before saving: a stale non-null ref would make the
+      // realtime handler believe a local edit is forever in
+      // flight and drop every remote change.
+      saveTimerRef.current = null;
       const saver =
         saveBaseByIdApi(base).catch(() => saveFullBase(base));
       saver
@@ -347,6 +406,7 @@ export default function App() {
     return () => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
       }
     };
   }, [base]);
@@ -542,6 +602,28 @@ export default function App() {
       const rules = (base.automations ?? []).filter(
         (r) => r.enabled && r.tableId === tableId && r.trigger === trigger
       );
+      // Append one execution-log entry (newest first, cap 20) and
+      // refresh lastRunAt/lastResult/runCount in the same commit.
+      const logRun = (ruleId: string, ok: boolean, message: string) => {
+        const at = new Date().toISOString();
+        commit(
+          (prev) => ({
+            ...prev,
+            automations: (prev.automations ?? []).map((a) =>
+              a.id === ruleId
+                ? {
+                    ...a,
+                    lastRunAt: at,
+                    lastResult: message,
+                    runCount: (a.runCount ?? 0) + 1,
+                    logs: [{ at, ok, message }, ...(a.logs ?? [])].slice(0, 20),
+                  }
+                : a
+            ),
+          }),
+          false
+        );
+      };
       if (rules.length === 0) return;
 
       const tbl = base.tables.find((t) => t.id === tableId);
@@ -591,23 +673,18 @@ export default function App() {
                     }
                   : t
               ),
-              automations: (prev.automations ?? []).map((a) =>
-                a.id === rule.id
-                  ? {
-                      ...a,
-                      lastRunAt: now,
-                      lastResult: `已更新「${targetField.name}」`,
-                      runCount: (a.runCount ?? 0) + 1,
-                    }
-                  : a
-              ),
             }),
             false
           );
+          logRun(rule.id, true, `已更新「${targetField.name}」`);
         } else if (rule.action === 'aiFill' && rule.actionFieldId) {
           const aiField = tbl.fields.find((f) => f.id === rule.actionFieldId && f.type === 'ai');
           if (aiField && triggerAIRef.current) {
-            void triggerAIRef.current(record.id, aiField);
+            void triggerAIRef.current(record.id, aiField).then((ok) =>
+              logRun(rule.id, ok, ok ? `AI 已填充「${aiField.name}」` : 'AI 填充失败')
+            );
+          } else {
+            logRun(rule.id, false, 'AI 字段不存在或未就绪');
           }
         } else if (rule.action === 'webhook' && rule.webhookUrl) {
           const payloadValues: Record<string, string> = {};
@@ -628,25 +705,79 @@ export default function App() {
             values: payloadValues,
             timestamp: new Date().toISOString(),
           }).then((res) => {
-            commit(
-              (prev) => ({
-                ...prev,
-                automations: (prev.automations ?? []).map((a) =>
-                  a.id === rule.id
-                    ? {
-                        ...a,
-                        lastRunAt: new Date().toISOString(),
-                        lastResult: res.ok
-                          ? `Webhook 成功 (${res.status})`
-                          : `Webhook 失败：${res.message}`,
-                        runCount: (a.runCount ?? 0) + 1,
-                      }
-                    : a
-                ),
-              }),
-              false
+            logRun(
+              rule.id,
+              res.ok,
+              res.ok ? `Webhook 成功 (${res.status})` : `Webhook 失败：${res.message}`
             );
           });
+        } else if (rule.action === 'email' && rule.emailTo) {
+          const lines = tbl.fields
+            .map((f) => {
+              const txt = getDisplayText(
+                f.id === changedFieldId ? newValue : record.values[f.id],
+                f,
+                base.members,
+                base.tables
+              );
+              return txt ? `${f.name}：${txt}` : '';
+            })
+            .filter(Boolean);
+          void sendAutomationEmailApi({
+            to: rule.emailTo,
+            subject:
+              rule.emailSubject ||
+              `【多维表格自动化】${rule.name}（${tbl.name}）`,
+            text: [
+              `规则「${rule.name}」在数据表「${tbl.name}」触发（${trigger === 'recordCreated' ? '新增记录' : '字段变更'}）。`,
+              '',
+              ...lines,
+            ].join('\n'),
+          }).then((res) => logRun(rule.id, res.ok, res.message));
+        } else if (rule.action === 'createRecord') {
+          const target =
+            base.tables.find((t) => t.id === rule.targetTableId) ?? tbl;
+          const primary =
+            target.fields.find((f) => f.isPrimary) ?? target.fields[0];
+          if (!primary) {
+            logRun(rule.id, false, '目标表无字段，无法新建记录');
+            continue;
+          }
+          // {{字段名}} substitution from the triggering record.
+          const title = (rule.actionValue || '自动化新建记录').replace(
+            /\{\{([^}]+)\}\}/g,
+            (_m, name: string) => {
+              const f = tbl.fields.find((x) => x.name === name.trim());
+              return f
+                ? getDisplayText(
+                    f.id === changedFieldId ? newValue : record.values[f.id],
+                    f,
+                    base.members,
+                    base.tables
+                  )
+                : '';
+            }
+          );
+          const now = new Date().toISOString();
+          const newRec: TableRecord = {
+            id: uid('rec'),
+            values: { [primary.id]: title },
+            comments: [],
+            createdAt: now,
+            updatedAt: now,
+          };
+          commit(
+            (prev) => ({
+              ...prev,
+              tables: prev.tables.map((t) =>
+                t.id === target.id
+                  ? { ...t, records: [...t.records, newRec] }
+                  : t
+              ),
+            }),
+            false
+          );
+          logRun(rule.id, true, `已在「${target.name}」新建记录「${title}」`);
         }
       }
     },

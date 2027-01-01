@@ -39,7 +39,7 @@ use jm_contracts::{
 use std::path::{Path as FsPath, PathBuf};
 
 use crate::{
-    AI_NOT_CONFIGURED, AppState, ai_upstream, app_info, app_origin_url, app_token,
+    AI_NOT_CONFIGURED, AppState, ai_upstream, app_info, app_origin_url_for, app_token,
     declared_permissions, err, invalidate_registry, load_ai_config, random_hex, record_approval,
     request_token, scan_manifests, token_eq, unix_millis,
 };
@@ -267,6 +267,10 @@ pub(crate) fn validate_generated(
         schedules: Vec::new(),
         static_app: true,
         source: "ai".to_string(),
+        origin: String::new(),
+        require_auth: false,
+        ai_profiles: Vec::new(),
+        public_functions: Vec::new(),
     };
     Ok((manifest, html))
 }
@@ -343,7 +347,9 @@ pub(crate) async fn generate(
         "max_tokens": 8192,
         "stream": false,
     });
-    let content = tokio::task::spawn_blocking(move || ai_upstream(&cfg, &payload))
+    let model = cfg.model.clone();
+    let started = std::time::Instant::now();
+    let up = tokio::task::spawn_blocking(move || ai_upstream(&cfg, &payload))
         .await
         .map_err(|e| {
             err(
@@ -352,6 +358,24 @@ pub(crate) async fn generate(
             )
         })?
         .map_err(|(status, msg)| err(status, &msg))?;
+    crate::ai::record_usage(
+        &state,
+        &crate::ai::UsageRecord {
+            caller: &crate::ai::AiCaller::Master,
+            profile: "default",
+            model: &model,
+            stream: false,
+            ok: true,
+            error: "",
+            usage: up.usage.unwrap_or(crate::ai::TokenUsage {
+                prompt: crate::ai::estimate_tokens(&format!("{system}\n{user}")),
+                completion: crate::ai::estimate_tokens(&up.content),
+                from_upstream: false,
+            }),
+            latency_ms: started.elapsed().as_millis() as i64,
+        },
+    );
+    let content = up.content;
     let value = parse_model_json(&content).map_err(|e| err(StatusCode::BAD_GATEWAY, &e))?;
     let builtin_ids: Vec<String> = scan_manifests(&state.apps_dir)
         .into_iter()
@@ -383,7 +407,7 @@ pub(crate) async fn generate(
         .and_then(|_| std::fs::write(dir.join("index.html"), &html))
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     Ok(Json(AppDraftInfo {
-        preview_url: app_origin_url(&draft_id, &headers),
+        preview_url: app_origin_url_for(&state, &draft_id, &headers),
         draft_id,
         app_id: manifest.id,
         name: manifest.name,
@@ -492,6 +516,14 @@ pub(crate) async fn install(
 
     let backup_available = install_package(&state, &manifest, &html)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    crate::logs::emit(
+        &state,
+        "info",
+        "app",
+        Some(&manifest.id),
+        format!("安装生成 APP {} v{}", manifest.id, manifest.version),
+        serde_json::json!({ "source": manifest.source, "backup_available": backup_available }),
+    );
     let _ = std::fs::remove_dir_all(&draft_dir);
     Ok(Json(AppInstallResponse {
         app: app_info(&state, &manifest, &headers),
@@ -598,6 +630,14 @@ pub(crate) async fn rollback(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let _ = std::fs::remove_dir_all(&newest);
     invalidate_registry(&state);
+    crate::logs::emit(
+        &state,
+        "warn",
+        "app",
+        Some(&app_id),
+        format!("回滚 APP {app_id} 到备份版本"),
+        serde_json::json!({}),
+    );
     let manifest = scan_manifests(&user_apps_dir(&state))
         .into_iter()
         .find(|m| m.id == app_id)
@@ -706,6 +746,10 @@ mod tests {
             schedules: Vec::new(),
             static_app: true,
             source: "ai".into(),
+            origin: String::new(),
+            require_auth: false,
+            ai_profiles: Vec::new(),
+            public_functions: Vec::new(),
         };
         let (m, _) = validate_generated(
             &generated("crm", serde_json::json!(["data.collections"]), good_html()),

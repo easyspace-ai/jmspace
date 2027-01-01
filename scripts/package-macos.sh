@@ -97,11 +97,16 @@ chmod +x "$RES/jm-daemon" "$RES/jm-mcp"
 for app in notes todo; do
   mkdir -p "$RES/apps/$app"
   cp "apps/$app/manifest.json" "apps/$app/index.html" "$RES/apps/$app/"
+  [ -f "apps/$app/README.md" ] && cp "apps/$app/README.md" "$RES/apps/$app/"
+  # todo ships backend functions (reminder scan); a static app
+  # without its functions/ dir silently loses scheduled jobs.
+  [ -d "apps/$app/functions" ] && cp -R "apps/$app/functions" "$RES/apps/$app/functions"
 done
 mkdir -p "$RES/apps/bitable"
 cp apps/bitable/manifest.json "$RES/apps/bitable/"
 cp -R apps/bitable/dist "$RES/apps/bitable/dist"
 cp -R apps/bitable/functions "$RES/apps/bitable/functions"
+[ -f apps/bitable/README.md ] && cp apps/bitable/README.md "$RES/apps/bitable/"
 
 # Name/version in Info.plist (bundle-cef-app generates the file).
 PLIST="dist-package/jmspace.app/Contents/Info.plist"

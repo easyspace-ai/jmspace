@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{APP_NAME}}</title>
+<style>body{font-family:system-ui;margin:2rem;max-width:640px}li{margin:.3rem 0}</style>
+</head><body>
+<h1>{{APP_NAME}}</h1>
+<p>单文件 APP 模板：数据经底座 collections API 存取，项目隔离。</p>
+<input id="text" placeholder="写点什么…"> <button id="add">添加</button>
+<ul id="list"></ul>
+<script>
+// daemon 托管时注入 window.__JM_APP__ = {appId, project, token, permissions}
+const app = window.__JM_APP__ || { project: "{{APP_ID}}", token: "" };
+const api = (path, opts = {}) => fetch(`/api/projects/${app.project}${path}`, {
+  credentials: "same-origin",
+  headers: { "content-type": "application/json", authorization: `Bearer ${app.token}` },
+  ...opts,
+}).then(async r => { if (!r.ok) throw new Error(await r.text()); return r.status === 204 ? null : r.json(); });
+
+async function render() {
+  const { documents } = await api("/collections/items");
+  document.getElementById("list").innerHTML =
+    documents.map(d => `<li>${d.text.replace(/</g, "&lt;")}</li>`).join("") || "<li>（空）</li>";
+}
+document.getElementById("add").onclick = async () => {
+  const text = document.getElementById("text").value.trim();
+  if (!text) return;
+  await api("/collections/items", { method: "POST", body: JSON.stringify({ text }) });
+  document.getElementById("text").value = "";
+  render();
+};
+render();
+</script></body></html>

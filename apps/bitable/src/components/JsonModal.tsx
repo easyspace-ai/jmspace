@@ -29,15 +29,21 @@ import {
   cleanupOrphanUploadsApi,
   createBackupApi,
   deleteBackupApi,
+  downloadProjectPackageApi,
   fetchWebDavStatusApi,
   listBackupsApi,
+  listWebDavRemoteApi,
+  pullWebDavBackupApi,
   restoreBackupApi,
+  saveWebDavConfigApi,
   scanOrphanUploadsApi,
   syncWebDavBackupApi,
+  testWebDavApi,
   testAIConnectionApi,
   type AIStatus,
   type BackendHealth,
   type OrphanUploadItem,
+  type WebDavRemoteFile,
   type WebDavStatus,
 } from '../services/api';
 import { formatDateTime, inferColumnType, parseDelimitedText, tableToCSV, uid } from '../utils/tableEngine';
@@ -94,6 +100,14 @@ export function JsonModal({
   const [orphansBytes, setOrphansBytes] = useState(0);
   const [scanningOrphans, setScanningOrphans] = useState(false);
   const [cleaningOrphans, setCleaningOrphans] = useState(false);
+  const [wdUrl, setWdUrl] = useState('');
+  const [wdUsername, setWdUsername] = useState('');
+  const [wdPassword, setWdPassword] = useState('');
+  const [wdDir, setWdDir] = useState('');
+  const [wdIntervalHours, setWdIntervalHours] = useState(0);
+  const [wdSaving, setWdSaving] = useState(false);
+  const [wdRemote, setWdRemote] = useState<WebDavRemoteFile[] | null>(null);
+  const [wdPulling, setWdPulling] = useState<string | null>(null);
 
   const loadBackups = async () => {
     setBackupsLoading(true);
@@ -101,6 +115,12 @@ export function JsonModal({
       const [list, wd] = await Promise.all([listBackupsApi(), fetchWebDavStatusApi()]);
       setBackups(list);
       setWebDavStatus(wd);
+      if (wd) {
+        setWdUrl(wd.url ?? '');
+        setWdUsername(wd.username ?? '');
+        setWdDir(wd.dir ?? '');
+        setWdIntervalHours(Math.round((wd.intervalSecs ?? 0) / 3600));
+      }
     } catch (err) {
       setBackupMsg({ ok: false, text: err instanceof Error ? err.message : '加载快照失败' });
     } finally {
@@ -435,20 +455,31 @@ export function JsonModal({
                   系统每天首次保存时自动生成一份快照，最多保留最近 16 份历史版本。
                 </p>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <a
-                    href="/api/backups/export-zip"
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await downloadProjectPackageApi();
+                        await loadBackups();
+                      } catch (err) {
+                        setBackupMsg({
+                          ok: false,
+                          text: err instanceof Error ? err.message : '下载失败',
+                        });
+                      }
+                    }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[#1F2329] text-[12.5px] font-medium hover:bg-[#F5F6F7]"
                   >
                     <Archive className="w-3.5 h-3.5 text-[#3370FF]" />
-                    下载全库 ZIP
-                  </a>
+                    下载全库备份包
+                  </button>
                   <button
                     type="button"
                     disabled={syncingWebDav}
                     title={
                       webDavStatus?.configured
                         ? `同步至 ${webDavStatus.targetOrigin}`
-                        : '请在服务端 .env 配置 WEBDAV_URL'
+                        : '请先在下方填写 WebDAV 配置'
                     }
                     onClick={async () => {
                       setSyncingWebDav(true);
@@ -507,11 +538,144 @@ export function JsonModal({
                   </button>
                 </div>
               </div>
-              <div className="text-[11.5px] text-[#8F959E]">
-                WebDAV 状态：
-                {webDavStatus?.configured
-                  ? `已配置 (${webDavStatus.targetOrigin})`
-                  : '未配置（如需远端备份，请在服务端 .env 设置 WEBDAV_URL / WEBDAV_USERNAME / WEBDAV_PASSWORD）'}
+              <div className="rounded-lg border border-[#EBEDF0] bg-[#FAFBFD] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-[13px] font-medium text-[#1F2329]">WebDAV 远端备份</div>
+                  <div className="text-[11.5px] text-[#8F959E]">
+                    {webDavStatus?.configured
+                      ? `已配置 (${webDavStatus.targetOrigin})${webDavStatus.lastResult ? ` · ${webDavStatus.lastResult}` : ''}`
+                      : '未配置'}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="url"
+                    value={wdUrl}
+                    onChange={(e) => setWdUrl(e.target.value)}
+                    placeholder="服务器地址 https://dav.example.com/dav"
+                    className="sm:col-span-2 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                  <input
+                    type="text"
+                    value={wdUsername}
+                    onChange={(e) => setWdUsername(e.target.value)}
+                    placeholder="用户名"
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                  <input
+                    type="password"
+                    value={wdPassword}
+                    onChange={(e) => setWdPassword(e.target.value)}
+                    placeholder={webDavStatus?.hasPassword ? '密码已保存（留空不改）' : '密码'}
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                  <input
+                    type="text"
+                    value={wdDir}
+                    onChange={(e) => setWdDir(e.target.value)}
+                    placeholder="远端目录（可选，如 jmspace/bitable）"
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                  <label className="flex items-center gap-2 text-[12px] text-[#4E5969]">
+                    定时同步（小时，0=关）
+                    <input
+                      type="number"
+                      min={0}
+                      max={720}
+                      value={wdIntervalHours}
+                      onChange={(e) => setWdIntervalHours(Number(e.target.value) || 0)}
+                      className="w-20 px-2 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                    />
+                  </label>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={wdSaving}
+                    onClick={async () => {
+                      setWdSaving(true);
+                      setBackupMsg(null);
+                      try {
+                        const st = await saveWebDavConfigApi({
+                          url: wdUrl.trim(),
+                          username: wdUsername.trim(),
+                          password: wdPassword,
+                          dir: wdDir.trim(),
+                          intervalSecs: wdIntervalHours * 3600,
+                        });
+                        setWebDavStatus(st);
+                        setWdPassword('');
+                        setBackupMsg({ ok: true, text: 'WebDAV 配置已保存（凭据存 daemon，不回显）' });
+                      } catch (err) {
+                        setBackupMsg({ ok: false, text: err instanceof Error ? err.message : '保存失败' });
+                      } finally {
+                        setWdSaving(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-md bg-[#3370FF] text-white text-[12.5px] font-medium hover:bg-[#245BDB] disabled:opacity-50"
+                  >
+                    保存配置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const res = await testWebDavApi();
+                        setBackupMsg({ ok: res.ok, text: res.message });
+                      } catch (err) {
+                        setBackupMsg({ ok: false, text: err instanceof Error ? err.message : '连接测试失败' });
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] hover:bg-[#F5F6F7]"
+                  >
+                    测试连接
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        setWdRemote(await listWebDavRemoteApi());
+                      } catch (err) {
+                        setBackupMsg({ ok: false, text: err instanceof Error ? err.message : '远端列表失败' });
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] hover:bg-[#F5F6F7]"
+                  >
+                    查看远端备份
+                  </button>
+                </div>
+                {wdRemote !== null && (
+                  <div className="text-[12px] text-[#646A73] space-y-1">
+                    {wdRemote.length === 0
+                      ? '远端目录暂无备份包。'
+                      : wdRemote.map((f) => (
+                          <div key={f.filename} className="flex items-center justify-between gap-2 bg-white border border-[#EBEDF0] rounded-md px-2.5 py-1.5">
+                            <span className="font-mono truncate">
+                              {f.filename} · {(f.size / 1024).toFixed(1)} KB
+                            </span>
+                            <button
+                              type="button"
+                              disabled={wdPulling === f.filename}
+                              onClick={async () => {
+                                setWdPulling(f.filename);
+                                try {
+                                  await pullWebDavBackupApi(f.filename);
+                                  await loadBackups();
+                                  setBackupMsg({ ok: true, text: `已拉取 ${f.filename} 到本地快照列表，可在下方恢复` });
+                                } catch (err) {
+                                  setBackupMsg({ ok: false, text: err instanceof Error ? err.message : '拉取失败' });
+                                } finally {
+                                  setWdPulling(null);
+                                }
+                              }}
+                              className="shrink-0 px-2 py-0.5 rounded border border-[#DEE0E3] text-[11.5px] text-[#245BDB] hover:bg-[#EBF2FF] disabled:opacity-50"
+                            >
+                              拉取到本地
+                            </button>
+                          </div>
+                        ))}
+                  </div>
+                )}
               </div>
 
               {backupMsg && (
@@ -635,7 +799,7 @@ export function JsonModal({
                   <div>
                     <div className="text-[13px] font-medium text-[#1F2329]">孤儿附件清理</div>
                     <div className="text-[11.5px] text-[#8F959E]">
-                      扫描 data/uploads/ 中不再被任何多维表格引用的历史附件，释放磁盘空间。
+                      扫描底座文件库中不再被任何多维表格引用的历史附件，释放磁盘空间。
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -674,7 +838,7 @@ export function JsonModal({
                           setCleaningOrphans(true);
                           try {
                             const res = await cleanupOrphanUploadsApi(
-                              orphans.map((o) => o.filename)
+                              orphans.map((o) => o.id)
                             );
                             setBackupMsg({
                               ok: true,

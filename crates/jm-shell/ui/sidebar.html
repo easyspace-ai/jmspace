@@ -7,26 +7,34 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: #f8f9fa; color: #202124; height: 100vh;
+    background: #f0f4f9; color: #202124; height: 100vh;
     display: flex; flex-direction: column; border-left: 1px solid #dadce0;
     font-size: 13px;
   }
-  header { padding: 14px 16px 10px; border-bottom: 1px solid #e8eaed; }
+  header { padding: 12px 14px 8px; }
+  header .title-row { display: flex; align-items: center; justify-content: space-between; }
   header h2 { font-size: 15px; font-weight: 600; }
+  #clear-history { border: 0; background: none; color: #5f6368; font-size: 12px; cursor: pointer; }
+  #clear-history:hover { color: #b3261e; }
+  /* Current-page context card */
   #tab-context { margin-top: 8px; background: #fff; border: 1px solid #e8eaed;
-    border-radius: 10px; padding: 8px 10px; }
-  #tab-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    border-radius: 12px; padding: 8px 11px; box-shadow: 0 1px 2px rgba(60,64,67,.08); }
+  #tab-context .ctx-label { font-size: 10px; color: #80868b; letter-spacing: .06em; }
+  #tab-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
   #tab-url { color: #5f6368; font-size: 11px; white-space: nowrap; overflow: hidden;
     text-overflow: ellipsis; margin-top: 2px; }
-  main { flex: 1; padding: 12px 16px; overflow-y: auto; }
-  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-  .tools button {
-    height: 30px; padding: 0 12px; border: 1px solid #dadce0; border-radius: 15px;
+  /* Quick chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px 4px; }
+  .chips button, .tools button {
+    height: 28px; padding: 0 11px; border: 1px solid #dadce0; border-radius: 14px;
     background: #fff; color: #202124; font-size: 12px; cursor: pointer;
   }
-  .tools button:hover { background: #e8f0fe; border-color: #1a73e8; color: #174ea6; }
-  .tools button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+  .chips button:hover, .tools button:hover { background: #e8f0fe; border-color: #1a73e8; color: #174ea6; }
+  .chips button.primary, .tools button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
   .tools button:disabled { opacity: .45; cursor: default; }
+  details.manual { padding: 4px 14px 0; }
+  details.manual summary { font-size: 12px; color: #5f6368; cursor: pointer; padding: 4px 0; }
+  .tools { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
   .row { display: flex; gap: 6px; margin-bottom: 8px; }
   .row input {
     flex: 1; min-width: 0; height: 30px; border: 1px solid #dadce0; border-radius: 8px;
@@ -36,23 +44,42 @@
     height: 30px; padding: 0 12px; border: 1px solid #dadce0; border-radius: 8px;
     background: #fff; font-size: 12px; cursor: pointer; white-space: nowrap;
   }
-  #result { background: #fff; border: 1px solid #e8eaed; border-radius: 10px;
-    padding: 10px; min-height: 80px; line-height: 1.6; word-break: break-word; }
-  #result .status { color: #5f6368; }
-  #result .error { color: #b3261e; }
-  #result .ok { color: #137333; font-weight: 600; }
-  #result pre { white-space: pre-wrap; font-size: 12px; max-height: 320px; overflow-y: auto; }
-  #result table { border-collapse: collapse; font-size: 12px; margin: 6px 0; }
-  #result td, #result th { border: 1px solid #e8eaed; padding: 3px 7px; text-align: left; }
-  #result img { max-width: 100%; border-radius: 6px; border: 1px solid #e8eaed; }
-  #result a { color: #1a73e8; text-decoration: none; }
-  #result .confirm-actions { display: flex; gap: 8px; margin-top: 10px; }
-  #result .confirm-actions button {
+  /* Conversation stream (id kept as #result for tooling) */
+  #result { flex: 1; overflow-y: auto; padding: 10px 14px 14px;
+    display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 92%; line-height: 1.6; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: #1a73e8; color: #fff;
+    border-radius: 14px 14px 4px 14px; padding: 8px 12px; }
+  .msg.assistant { align-self: flex-start; background: #fff; border: 1px solid #e8eaed;
+    border-radius: 14px 14px 14px 4px; padding: 9px 12px; width: 100%; }
+  .msg .status { color: #5f6368; }
+  .msg .error { color: #b3261e; }
+  .msg .ok { color: #137333; font-weight: 600; }
+  .msg pre { white-space: pre-wrap; font-size: 12px; max-height: 300px; overflow-y: auto; }
+  .msg table { border-collapse: collapse; font-size: 12px; margin: 6px 0; display: block; overflow-x: auto; }
+  .msg td, .msg th { border: 1px solid #e8eaed; padding: 3px 7px; text-align: left; white-space: nowrap; }
+  .msg img { max-width: 100%; border-radius: 6px; border: 1px solid #e8eaed; }
+  .msg a { color: #1a73e8; text-decoration: none; }
+  .stream-note { font-size: 10px; color: #9aa0a6; margin-top: 4px; }
+  /* Tool / plan cards */
+  .tool-card { border: 1px solid #e8eaed; border-radius: 10px; padding: 8px 10px; margin-top: 6px; background: #fbfcfe; }
+  .tool-card .tool-head { font-size: 11px; color: #5f6368; font-weight: 600; letter-spacing: .03em; }
+  .plan-steps { list-style: none; margin-top: 6px; }
+  .plan-steps li { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; color: #5f6368; }
+  .plan-steps li .mark { flex: 0 0 16px; text-align: center; }
+  .plan-steps li.running { color: #174ea6; font-weight: 600; }
+  .plan-steps li.done { color: #137333; }
+  .plan-steps li.failed { color: #b3261e; font-weight: 600; }
+  .plan-steps .write-tag { font-size: 10px; color: #b06000; border: 1px solid #f0c36d;
+    border-radius: 8px; padding: 0 6px; margin-left: 6px; white-space: nowrap; }
+  .confirm-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .confirm-actions button {
     height: 30px; padding: 0 14px; border-radius: 15px; font-size: 12px; cursor: pointer;
     border: 1px solid #dadce0; background: #fff;
   }
-  #result .confirm-actions button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
-  footer { padding: 12px; border-top: 1px solid #e8eaed; display: flex; gap: 8px; }
+  .confirm-actions button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+  .confirm-actions button:disabled { opacity: .45; cursor: default; }
+  footer { padding: 10px 12px; border-top: 1px solid #e8eaed; display: flex; gap: 8px; background: #f8f9fa; }
   footer input {
     flex: 1; min-width: 0; height: 38px; border: 1px solid #dadce0; border-radius: 19px;
     padding: 0 14px; font-size: 13px; outline: none; background: #fff;
@@ -65,13 +92,25 @@
 </head>
 <body>
   <header>
-    <h2>Agent 助手</h2>
+    <div class="title-row">
+      <h2>Agent 助手</h2>
+      <button id="clear-history" title="清空本次对话">清空</button>
+    </div>
     <div id="tab-context">
+      <div class="ctx-label">当前页</div>
       <div id="tab-title">（无活动标签页）</div>
       <div id="tab-url"></div>
     </div>
   </header>
-  <main>
+  <div class="chips">
+    <button data-chip="提取表格并存入多维表格" class="primary">提取表格并存入</button>
+    <button data-chip="提取文本">提取文本</button>
+    <button data-chip="提取链接">提取链接</button>
+    <button data-chip="截图">截图</button>
+    <button data-chip="帮我做一个 CRM">做一个 CRM</button>
+  </div>
+  <details class="manual">
+    <summary>手动工具</summary>
     <div class="tools">
       <button data-tool="extract_text">提取文本</button>
       <button data-tool="extract_links">提取链接</button>
@@ -92,10 +131,10 @@
       <input id="create-app-prompt" placeholder="描述想要的应用，如：客户管理 CRM">
       <button id="create-app-btn">AI 创建 APP</button>
     </div>
-    <div id="result"><span class="status">打开一个网页后，用上方工具或下方指令操作当前页。试试「提取表格」。</span></div>
-  </main>
+  </details>
+  <main id="result"></main>
   <footer>
-    <input id="instruction" placeholder="指令，如：提取表格 / 帮我做一个 CRM">
+    <input id="instruction" placeholder="说一句，如：把这个表格存入多维表格">
     <button id="send">发送</button>
   </footer>
 <script>
@@ -105,9 +144,25 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
-  var lastExtract = null; // {title, url, rows?, text?} for save-to-bitable
-  var resultEl = document.getElementById('result');
+  var streamEl = document.getElementById('result');
   var saveBtn = document.getElementById('save-bitable');
+  var lastExtract = null;
+  var plans = {}; // plan_id -> {el, steps:[li], calls:[...]}
+
+  function scrollDown() { streamEl.scrollTop = streamEl.scrollHeight; }
+  function addMsg(cls, html) {
+    var div = document.createElement('div');
+    div.className = 'msg ' + cls;
+    div.innerHTML = html;
+    streamEl.appendChild(div);
+    scrollDown();
+    return div;
+  }
+  function addUser(text) { return addMsg('user', esc(text)); }
+  function addAssistant(html) { return addMsg('assistant', html); }
+  function addStatus(text) {
+    return addAssistant('<span class="status">' + esc(text) + '</span>');
+  }
 
   window.__baseAgentOnState = function (state) {
     document.getElementById('tab-title').textContent = state.tab_title || '（无标题）';
@@ -125,105 +180,279 @@
     return html + '</table>';
   }
 
-  window.__baseAgentOnResult = function (r) {
-    if (!r.ok) {
-      resultEl.innerHTML = '<span class="error">' + esc(r.error || '执行失败') + '</span>';
-      return;
-    }
+  // Render one tool result's body (shared by standalone cards and
+  // plan step cards). Also refreshes lastExtract for the manual
+  // save button.
+  function toolBody(r) {
     var d = r.data || {};
+    if (!r.ok) return '<span class="error">' + esc(r.error || '执行失败') + '</span>';
     if (r.tool === 'extract_text') {
       lastExtract = { title: d.title || r.tab_title, url: d.url || r.tab_url, text: d.text || '' };
       saveBtn.disabled = !lastExtract.text;
-      resultEl.innerHTML = '<div class="ok">已提取文本</div><pre>' + esc(d.text || '') + '</pre>';
-    } else if (r.tool === 'extract_links') {
+      return '<div class="ok">已提取文本</div><pre>' + esc(d.text || '') + '</pre>';
+    }
+    if (r.tool === 'extract_links') {
       var links = d.links || [];
       lastExtract = {
         title: d.title || r.tab_title, url: d.url || r.tab_url,
         rows: [['文本', '链接']].concat(links.map(function (l) { return [l.text, l.href]; }))
       };
       saveBtn.disabled = !links.length;
-      resultEl.innerHTML = '<div class="ok">已提取 ' + links.length + ' 个链接</div>' +
+      return '<div class="ok">已提取 ' + links.length + ' 个链接</div>' +
         links.slice(0, 50).map(function (l) {
           return '<div><a href="#" title="' + esc(l.href) + '">' + esc(l.text || l.href) + '</a></div>';
         }).join('');
-    } else if (r.tool === 'extract_table') {
+    }
+    if (r.tool === 'extract_table') {
       var tables = d.tables || [];
       var first = tables.length ? tables[0].rows : [];
       lastExtract = { title: d.title || r.tab_title, url: d.url || r.tab_url, rows: first };
       saveBtn.disabled = !first.length;
-      resultEl.innerHTML = '<div class="ok">已提取 ' + tables.length + ' 张表' +
+      return '<div class="ok">已提取 ' + tables.length + ' 张表' +
         (tables.length ? '（第一张 ' + first.length + ' 行）' : '') + '</div>' +
         tables.map(function (t) { return renderTable(t.rows); }).join('');
-    } else if (r.tool === 'screenshot') {
-      resultEl.innerHTML = '<div class="ok">页面截图</div><img src="' + d.image + '">';
-    } else if (r.tool === 'click') {
-      resultEl.innerHTML = '<div class="ok">已点击</div><div>' +
+    }
+    if (r.tool === 'screenshot') {
+      return '<div class="ok">页面截图</div><img src="' + d.image + '">';
+    }
+    if (r.tool === 'click') {
+      return '<div class="ok">已点击</div><div>' +
         esc(d.tag || '') + '「' + esc(d.text || '') + '」</div>';
-    } else if (r.tool === 'fill') {
-      resultEl.innerHTML = '<div class="ok">已填写</div><div>当前值：' + esc(d.value || '') + '</div>';
-    } else if (r.tool === 'confirm') {
-      // Write tool from an instruction: show what will happen,
-      // execute only after explicit confirmation.
-      resultEl.innerHTML = '<div class="ok">将执行</div><div>' + esc(d.description || '') +
-        '</div><div class="confirm-actions">' +
-        '<button id="confirm-yes" class="primary">确认执行</button>' +
-        '<button id="confirm-no">取消</button></div>';
-      document.getElementById('confirm-yes').onclick = function () {
-        resultEl.innerHTML = '<span class="status">执行中…</span>';
-        send({ type: 'agent_tool', call: d.call });
-      };
-      document.getElementById('confirm-no').onclick = function () {
-        resultEl.innerHTML = '<span class="status">已取消，未执行。</span>';
-      };
-    } else if (r.tool === 'instruction') {
-      resultEl.innerHTML = '<span class="status">' + esc(d.message || '') + '</span>';
-    } else if (r.tool === 'app_draft') {
-      // Generated draft: preview tab already opened by the shell.
-      // Nothing is saved until 保存到启动器 is clicked.
-      resultEl.innerHTML = '<div class="ok">' + esc(d.icon || '🧩') + ' ' + esc(d.name) +
+    }
+    if (r.tool === 'fill') {
+      return '<div class="ok">已填写</div><div>当前值：' + esc(d.value || '') + '</div>';
+    }
+    if (r.tool === 'save_to_bitable') {
+      return '<div class="ok">已写入数据分叉，待审查合并</div><div>「' + esc(d.title) +
+        '」共 ' + d.records + ' 条记录。主数据未变：打开 Console「分叉审查」看 diff，批准合并后在多维表格可见，合并后可 undo。</div>';
+    }
+    return '<pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
+  }
+
+  var TOOL_LABEL = {
+    extract_text: '提取文本', extract_links: '提取链接', extract_table: '提取表格',
+    screenshot: '截图', click: '点击', fill: '填写', save_to_bitable: '存入多维表格'
+  };
+
+  function addToolCard(r) {
+    return addAssistant('<div class="tool-card"><div class="tool-head">' +
+      esc(TOOL_LABEL[r.tool] || r.tool) + '</div>' + toolBody(r) + '</div>');
+  }
+
+  // ---- plan confirm: one confirmation for the whole chain ----
+  function addPlanConfirm(d) {
+    var steps = d.steps || [];
+    var html = '<div class="ok">计划共 ' + steps.length + ' 步</div>' +
+      '<ul class="plan-steps">' + steps.map(function (s, i) {
+        return '<li><span class="mark">' + (i + 1) + '.</span><span>' + esc(s.description) +
+          (s.write ? '<span class="write-tag">写操作</span>' : '') + '</span></li>';
+      }).join('') + '</ul>' +
+      '<div class="status">确认后按顺序执行；存入多维表格只写数据分叉，审查合并前主数据不变。失败会停在该步，可重试。</div>' +
+      '<div class="confirm-actions">' +
+      '<button id="plan-confirm-yes" class="primary">确认执行整链</button>' +
+      '<button id="plan-confirm-no">取消</button></div>';
+    var el = addAssistant(html);
+    var yes = el.querySelector('#plan-confirm-yes');
+    var no = el.querySelector('#plan-confirm-no');
+    yes.onclick = function () {
+      yes.disabled = true; no.disabled = true;
+      yes.textContent = '已确认，执行中…';
+      send({ type: 'agent_plan_run', steps: steps.map(function (s) { return s.call; }) });
+    };
+    no.onclick = function () {
+      yes.disabled = true; no.disabled = true;
+      addStatus('已取消，未执行。');
+    };
+  }
+
+  // ---- plan progress events ----
+  function planCard(d) {
+    var p = plans[d.plan_id];
+    if (p) return p;
+    var el = addAssistant('<div class="tool-card"><div class="tool-head">执行计划（' +
+      d.total + ' 步）</div><ul class="plan-steps"></ul><div class="plan-body"></div></div>');
+    p = { el: el, list: el.querySelector('.plan-steps'),
+          body: el.querySelector('.plan-body'), items: {}, calls: d.calls || null };
+    plans[d.plan_id] = p;
+    return p;
+  }
+  function planItem(p, d) {
+    var li = p.items[d.index];
+    if (!li) {
+      li = document.createElement('li');
+      li.innerHTML = '<span class="mark">○</span><span class="desc"></span>';
+      // Keep items in step order even if events arrive sparse.
+      var placed = false;
+      for (var i = 0; i < p.list.children.length; i++) {
+        if (Number(p.list.children[i].dataset.index) > d.index) {
+          p.list.insertBefore(li, p.list.children[i]); placed = true; break;
+        }
+      }
+      if (!placed) p.list.appendChild(li);
+      li.dataset.index = d.index;
+      p.items[d.index] = li;
+    }
+    if (d.description) li.querySelector('.desc').textContent = d.description;
+    return li;
+  }
+  // Retry needs the step calls: remember the last confirmed plan.
+  var lastPlanCalls = null;
+  function onPlanEvent(d) {
+    var p = planCard(d);
+    if (d.phase === 'step_start') {
+      var li = planItem(p, d);
+      li.className = 'running';
+      li.querySelector('.mark').textContent = '…';
+    } else if (d.phase === 'step_done') {
+      var li2 = planItem(p, d);
+      li2.className = 'done';
+      li2.querySelector('.mark').textContent = '✓';
+      if (d.result) {
+        var card = document.createElement('div');
+        card.className = 'tool-card';
+        card.innerHTML = '<div class="tool-head">' +
+          esc(TOOL_LABEL[d.result.tool] || d.result.tool) + '</div>' + toolBody(d.result);
+        p.body.appendChild(card);
+      }
+    } else if (d.phase === 'step_failed') {
+      var li3 = planItem(p, d);
+      li3.className = 'failed';
+      li3.querySelector('.mark').textContent = '✗';
+      var err = document.createElement('div');
+      err.innerHTML = '<span class="error">第 ' + (d.index + 1) + ' 步失败：' +
+        esc(d.error || '') + '</span>后续步骤未执行。';
+      p.body.appendChild(err);
+      if (lastPlanCalls) {
+        var actions = document.createElement('div');
+        actions.className = 'confirm-actions';
+        actions.innerHTML = '<button class="primary" id="plan-retry">从这步重试</button>' +
+          '<button id="plan-abandon">放弃</button>';
+        p.body.appendChild(actions);
+        actions.querySelector('#plan-retry').onclick = function () {
+          actions.querySelector('#plan-retry').disabled = true;
+          send({ type: 'agent_plan_run', steps: lastPlanCalls, resume_from: d.index });
+        };
+        actions.querySelector('#plan-abandon').onclick = function () {
+          actions.querySelector('#plan-retry').disabled = true;
+          addStatus('已放弃该计划。');
+        };
+      }
+    } else if (d.phase === 'done') {
+      var done = document.createElement('div');
+      done.innerHTML = '<span class="ok">计划完成（' + d.total + ' 步）</span>';
+      p.body.appendChild(done);
+    }
+    scrollDown();
+  }
+
+  // ---- streaming narration: real model deltas from the
+  // daemon gateway (/api/ai/chat/stream), appended as they
+  // arrive; the done frame's summary replaces the raw text ----
+  var streams = {};
+  function onStream(d) {
+    var st = streams[d.stream_id];
+    if (!st) {
+      var el = addAssistant('<span class="stream-text"></span>' +
+        '<div class="stream-note">模型流式输出中…</div>');
+      st = { el: el, text: el.querySelector('.stream-text'),
+             note: el.querySelector('.stream-note') };
+      streams[d.stream_id] = st;
+    }
+    if (d.delta) {
+      st.text.textContent += d.delta;
+      scrollDown();
+    }
+    if (d.done) {
+      if (d.summary) {
+        st.text.textContent = d.summary;
+        if (st.note) st.note.remove();
+      } else {
+        st.el.remove();
+      }
+      delete streams[d.stream_id];
+      scrollDown();
+    }
+  }
+
+  window.__baseAgentOnResult = function (r) {
+    var d = r.data || {};
+    if (r.tool === 'stream') { onStream(d); return; }
+    if (r.tool === 'plan') { onPlanEvent(d); return; }
+    if (r.tool === 'plan_confirm') {
+      lastPlanCalls = (d.steps || []).map(function (s) { return s.call; });
+      addPlanConfirm(d);
+      return;
+    }
+    if (r.tool === 'confirm') { // legacy single-step shape
+      addPlanConfirm({ steps: [{ description: d.description, write: true, call: d.call }] });
+      return;
+    }
+    if (r.tool === 'instruction') {
+      if (r.ok) addStatus(d.message || '');
+      else addAssistant('<span class="error">' + esc(r.error || '执行失败') + '</span>');
+      return;
+    }
+    if (r.tool === 'app_draft') {
+      var el = addAssistant('<div class="ok">' + esc(d.icon || '🧩') + ' ' + esc(d.name) +
         ' v' + esc(d.version) + (d.revise ? '（修订版）' : '') + '</div>' +
         '<div>' + esc(d.description || '') + '</div>' +
         '<div class="status">预览已在新标签打开，可先试用录入数据；权限：' +
         esc((d.permissions || []).join('、')) + '。确认后保存到启动器，未确认不保存。</div>' +
         '<div class="confirm-actions">' +
-        '<button id="draft-save" class="primary">保存到启动器</button>' +
-        '<button id="draft-discard">放弃</button></div>';
-      document.getElementById('draft-save').onclick = function () {
-        resultEl.innerHTML = '<span class="status">保存中…</span>';
+        // Classes, not ids: draft cards accumulate in the
+        // conversation history, duplicate ids would make
+        // getElementById hit the oldest (stale) card.
+        '<button class="draft-save primary">保存到启动器</button>' +
+        '<button class="draft-discard">放弃</button></div>');
+      var saveBtn2 = el.querySelector('.draft-save');
+      var discardBtn = el.querySelector('.draft-discard');
+      var settle = function () {
+        saveBtn2.disabled = true;
+        discardBtn.disabled = true;
+      };
+      saveBtn2.onclick = function () {
+        settle();
+        addStatus('保存中…');
         send({ type: 'agent_install_draft', draft_id: d.draft_id });
       };
-      document.getElementById('draft-discard').onclick = function () {
+      discardBtn.onclick = function () {
+        settle();
         send({ type: 'agent_discard_draft', draft_id: d.draft_id });
       };
-    } else if (r.tool === 'app_installed') {
+      return;
+    }
+    if (r.tool === 'app_installed') {
       var app = d.app || {};
-      resultEl.innerHTML = '<div class="ok">已保存「' + esc(app.name) + '」v' +
+      var el2 = addAssistant('<div class="ok">已保存「' + esc(app.name) + '」v' +
         esc(app.version) + '</div><div class="status">已出现在启动器并打开，数据保存在底座项目 ' +
         esc(app.id) + '，重启后仍在。想改功能时打开它说「改一下…」。</div>' +
         (d.backup_available
-          ? '<div class="confirm-actions"><button id="app-rollback">回滚上一版</button></div>'
-          : '');
-      var rb = document.getElementById('app-rollback');
+          ? '<div class="confirm-actions"><button class="app-rollback">回滚上一版</button></div>'
+          : ''));
+      var rb = el2.querySelector('.app-rollback');
       if (rb) rb.onclick = function () {
+        rb.disabled = true;
         send({ type: 'agent_rollback_app', app_id: app.id });
       };
-    } else if (r.tool === 'save_to_bitable') {
-      resultEl.innerHTML = '<div class="ok">已存入多维表格</div><div>「' + esc(d.title) +
-        '」共 ' + d.records + ' 条记录，在启动器打开多维表格即可查看。</div>';
-    } else {
-      resultEl.innerHTML = '<pre>' + esc(JSON.stringify(d, null, 2)) + '</pre>';
+      return;
     }
+    if (r.tool === 'app_create' && !r.ok) {
+      addAssistant('<span class="error">' + esc(r.error || '生成失败') + '</span>');
+      return;
+    }
+    addToolCard(r);
   };
 
+  // ---- inputs ----
   document.querySelectorAll('.tools button[data-tool]').forEach(function (btn) {
     btn.onclick = function () {
-      resultEl.innerHTML = '<span class="status">执行中…</span>';
+      addUser(btn.textContent);
       send({ type: 'agent_tool', call: { tool: btn.dataset.tool } });
     };
   });
   saveBtn.onclick = function () {
     if (!lastExtract) return;
-    resultEl.innerHTML = '<span class="status">保存中…</span>';
+    addUser('存入多维表格');
     send({ type: 'agent_tool', call: {
       tool: 'save_to_bitable',
       title: (lastExtract.title || 'Agent 提取') + '（Agent 提取）',
@@ -235,14 +464,14 @@
   document.getElementById('click-btn').onclick = function () {
     var text = document.getElementById('click-text').value.trim();
     if (!text) return;
-    resultEl.innerHTML = '<span class="status">执行中…</span>';
+    addUser('点击「' + text + '」');
     send({ type: 'agent_tool', call: { tool: 'click', text: text } });
   };
   document.getElementById('fill-btn').onclick = function () {
     var selector = document.getElementById('fill-selector').value.trim();
     var value = document.getElementById('fill-value').value;
     if (!selector) return;
-    resultEl.innerHTML = '<span class="status">执行中…</span>';
+    addUser('填写 ' + selector + ' 为「' + value + '」');
     send({ type: 'agent_tool', call: { tool: 'fill', selector: selector, value: value } });
   };
   document.getElementById('create-app-btn').onclick = function () {
@@ -250,21 +479,36 @@
     var text = input.value.trim();
     if (!text) return;
     input.value = '';
-    resultEl.innerHTML = '<span class="status">AI 生成中…</span>';
+    addUser('AI 创建 APP：' + text);
     send({ type: 'agent_create_app', prompt: text });
   };
+  function sendInstructionText(text) {
+    addUser(text);
+    send({ type: 'agent_instruction', text: text });
+  }
+  document.querySelectorAll('.chips button[data-chip]').forEach(function (btn) {
+    btn.onclick = function () { sendInstructionText(btn.dataset.chip); };
+  });
   function sendInstruction() {
     var input = document.getElementById('instruction');
     var text = input.value.trim();
     if (!text) return;
     input.value = '';
-    resultEl.innerHTML = '<span class="status">执行中…</span>';
-    send({ type: 'agent_instruction', text: text });
+    sendInstructionText(text);
   }
   document.getElementById('send').onclick = sendInstruction;
   document.getElementById('instruction').addEventListener('keydown', function (e) {
     if (e.key === 'Enter') sendInstruction();
   });
+  document.getElementById('clear-history').onclick = function () {
+    streamEl.innerHTML = '';
+    plans = {}; streams = {};
+    greet();
+  };
+  function greet() {
+    addStatus('打开一个网页后，说一句指令或点上方快捷指令。试试「提取表格并存入多维表格」：多步计划一次确认，存入先写数据分叉待审查。');
+  }
+  greet();
   send({ type: 'ready' });
 </script>
 </body>

@@ -9,9 +9,12 @@
     "ai.chat",
     "functions",
     "data.kv",
-    "tasks"
+    "tasks",
+    "data.backup",
+    "webhooks",
+    "mail.send"
   ],
-  "version": "0.1.0",
+  "version": "0.2.0",
   "icon": "📊",
   "color": "#1a73e8",
   "schedules": [
@@ -22,6 +25,17 @@
       "params": {
         "function": "statsSnapshot"
       }
+    },
+    {
+      "name": "automation-tick",
+      "kind": "function",
+      "interval_secs": 60,
+      "params": {
+        "function": "automationTick"
+      }
     }
+  ],
+  "public_functions": [
+    "inbound/"
   ]
 }

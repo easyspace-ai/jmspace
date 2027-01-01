@@ -1,0 +1,25 @@
+# jm-daemon standalone image: BaaS backend + builtin apps, no shell.
+# Build context is the repo root. The bitable frontend must be built
+# first (apps/bitable/dist is gitignored):
+#   (cd apps/bitable && bun install && bun run build)
+#   docker build -f deploy/Dockerfile.daemon -t jm-daemon .
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p jm-daemon -p jm-mcp
+
+FROM debian:bookworm-slim
+RUN useradd --system --home /data jmspace && mkdir -p /data /opt/jmspace/apps \
+    && chown -R jmspace:jmspace /data
+COPY --from=build /src/target/release/jm-daemon /usr/local/bin/jm-daemon
+COPY --from=build /src/target/release/jm-mcp /usr/local/bin/jm-mcp
+COPY apps /opt/jmspace/apps
+# Drop frontend sources/node_modules if present in the build context;
+# the daemon only needs manifest.json + dist/ (+ functions/).
+RUN rm -rf /opt/jmspace/apps/*/node_modules /opt/jmspace/apps/*/src
+USER jmspace
+VOLUME /data
+EXPOSE 8787
+ENV JM_DAEMON_ADDR=0.0.0.0:8787 JM_DATA_DIR=/data JM_APPS_DIR=/opt/jmspace/apps
+ENTRYPOINT ["jm-daemon"]

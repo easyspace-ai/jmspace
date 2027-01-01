@@ -262,6 +262,21 @@ fn check_target(
     Ok((scheme, authority, host, port))
 }
 
+/// SSRF validation for a user-configured outbound URL (webhook
+/// targets): same checks as crawl targets minus the allowlist —
+/// the URL itself is the declaration, so what must be refused is
+/// non-http(s) schemes, embedded credentials, and any resolved
+/// private/loopback/link-local/metadata address unless the caller
+/// explicitly opted into private targets (`allow_private`, which
+/// the daemon only honours from its Console/master surface).
+/// Callers re-run this before every delivery attempt so a DNS
+/// change cannot quietly retarget a subscription inward; the
+/// residual resolve-then-connect TOCTOU matches crawl's.
+pub fn validate_outbound_url(url: &str, allow_private: bool) -> Result<(), String> {
+    let (_, _, host, _) = parse_url(url)?;
+    check_target(url, &[host], allow_private).map(|_| ())
+}
+
 /// Resolve a possibly-relative href against the page URL (enough
 /// of RFC 3986 for link extraction).
 fn resolve_href(base: &str, href: &str) -> Option<String> {

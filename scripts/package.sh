@@ -77,6 +77,9 @@ for app in notes todo; do
   mkdir -p "$OUT/apps/$app"
   cp "apps/$app/manifest.json" "apps/$app/index.html" "$OUT/apps/$app/"
   [ -f "apps/$app/README.md" ] && cp "apps/$app/README.md" "$OUT/apps/$app/"
+  # todo ships backend functions (reminder scan); a static app
+  # without its functions/ dir silently loses scheduled jobs.
+  [ -d "apps/$app/functions" ] && cp -R "apps/$app/functions" "$OUT/apps/$app/functions"
 done
 mkdir -p "$OUT/apps/bitable"
 cp apps/bitable/manifest.json "$OUT/apps/bitable/"

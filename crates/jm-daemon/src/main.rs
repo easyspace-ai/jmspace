@@ -11,7 +11,17 @@
 //!                                         (see jm_contracts::default_data_dir)
 //!   --apps-dir <path>    JM_APPS_DIR      default ./apps
 //!   --allowed-hosts <a,b> JM_ALLOWED_HOSTS extra Host values to accept
+//!   --single-domain       JM_SINGLE_DOMAIN=1 serve apps at /apps/<id>/
+//!                         on the apex origin (no wildcard DNS needed;
+//!                         all apps share one origin — see
+//!                         docs/deploy-daemon.md for the trade-off)
+//!   --public-url <url>    JM_PUBLIC_URL   public base URL behind a
+//!                         reverse proxy, for app entry URLs
 //!   --no-auth                             DISABLE auth (dev escape hatch)
+//!
+//! Management console: `/console` (master-token login -> HttpOnly
+//! session cookie + CSRF), hosted by the daemon itself so server
+//! deployments need no shell. See console.rs.
 //!
 //! AI gateway: model config lives in `<data-dir>/ai.json`
 //! (`{"base_url","model","api_key","timeout_secs"}`, keep it 0600)
@@ -20,7 +30,9 @@
 //! OpenAI-compatible endpoint works, including local Ollama
 //! (http://127.0.0.1:11434/v1). The key never leaves the daemon:
 //! apps call POST /api/ai/chat with their capability token and
-//! must declare the `ai.chat` manifest permission.
+//! must declare the `ai.chat` manifest permission. Named model
+//! profiles, SSE streaming (`/api/ai/chat/stream`) and per-call
+//! usage accounting live in ai.rs.
 //!
 //! Capabilities: per-project KV, document collections, file storage,
 //! static app hosting (`/apps/<app_id>/` serves
@@ -51,19 +63,61 @@
 //! Host headers are validated (loopback or --allowed-hosts) against
 //! DNS rebinding, and the data API sends no CORS headers.
 //!
+//! End-user auth (per project, Appwrite-style; see auth.rs):
+//! email+password accounts (argon2id, admin/member, first user is
+//! admin) with revocable hashed sessions. Off by default; when a
+//! project enables `require_auth` (manifest flag or Console
+//! switch), data/fn/ai calls must also carry a user session.
+//!
+//! API keys (per project, see apikeys.rs): `jm_key_…` server-side
+//! credentials with a scope subset and optional expiry, created in
+//! the Console, plaintext shown once, hash stored, revocable with
+//! immediate effect. A key bypasses its project's `require_auth`
+//! user gate (machine credential) but never its project binding
+//! or scopes; key management stays Console/master only.
+//!
+//! Collections support field query (where/orderBy/limit/offset/
+//! count, bound parameters only) and FTS5 full-text search
+//! (trigram tokenizer; see query.rs for the Chinese trade-off).
+//!
 //! Data isolation: one SQLite file per project under
 //! `<data-dir>/projects/<project>.db`.
+//!
+//! Messaging (messaging.rs): outbound webhooks (project
+//! subscriptions to document/kv/user/task events, HMAC-signed,
+//! retried with backoff, SSRF-checked) and SMTP email sending
+//! (`mail.send` permission, `{{var}}` templates, send log).
+//!
+//! Observability (logs.rs): HTTP requests, function `base.log`,
+//! task outcomes, MCP audit, auth and backup events land in one
+//! ring-retained `logs` table in system.db, queryable from the
+//! Console log page / `GET /api/logs` (master only; the app SDK
+//! has no log access).
 
+mod ai;
+mod apikeys;
 mod appgen;
+mod auth;
+mod backup;
+mod console;
+mod forks;
 mod functions;
 mod install;
+mod logs;
 mod mcp;
+mod messaging;
+mod oauth;
+mod query;
+mod realtime;
+mod security;
+mod store;
 mod tasks;
+mod webdav;
 
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -71,11 +125,10 @@ use axum::{
 };
 use jm_contracts::{
     AiChatRequest, AiChatResponse, AiConfigRequest, AiConfigResponse, AiStatusResponse, ApiError,
-    AppInfo, AppManifest,
-    AppRegistryResponse, CollectionListResponse, DocumentResponse, FileResponse, FileUploadRequest,
-    HealthResponse, KvEntry, KvListResponse, KvPutRequest, PLAYGROUND_PERMISSIONS,
-    PLAYGROUND_PROJECT, PROTOCOL_VERSION, PlaygroundTokenRequest, PlaygroundTokenResponse,
-    normalize_permission, permission_granted, valid_project_id,
+    AppInfo, AppManifest, AppRegistryResponse, CollectionListResponse, DocumentResponse,
+    FileResponse, FileUploadRequest, HealthResponse, KvEntry, KvListResponse, KvPutRequest,
+    PLAYGROUND_PERMISSIONS, PLAYGROUND_PROJECT, PROTOCOL_VERSION, PlaygroundTokenRequest,
+    PlaygroundTokenResponse, normalize_permission, permission_granted, valid_project_id,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::{
@@ -88,8 +141,15 @@ use std::{
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
     pub(crate) apps_dir: PathBuf,
-    /// Open per-project connections, created on first use.
-    pub(crate) dbs: Arc<Mutex<HashMap<String, Connection>>>,
+    /// Per-project connection pools, created on first use
+    /// (night slice 26: was one global Mutex<Connection> map,
+    /// serializing every project behind the slowest query).
+    pub(crate) dbs: Arc<Mutex<HashMap<String, Arc<DbPool>>>>,
+    /// Read side held for the duration of every `with_db` call;
+    /// the write side is taken only while a project DB file is
+    /// being swapped/deleted (backup restore, uninstall), so no
+    /// request can open a half-swapped file.
+    pub(crate) db_gate: Arc<std::sync::RwLock<()>>,
     pub(crate) auth: Arc<AuthConfig>,
     /// Registry cache: (scanned_at, apps). Manifests change rarely;
     /// a 1s TTL keeps auth checks off the filesystem hot path.
@@ -101,31 +161,130 @@ pub(crate) struct AppState {
     pub(crate) system_db: Arc<Mutex<Connection>>,
     /// Job ids currently executing (a job never overlaps itself).
     pub(crate) running_jobs: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Unified observability log sink (logs.rs): non-blocking,
+    /// batched into system.db by a writer thread.
+    pub(crate) logs: logs::LogSink,
+    /// Realtime SSE hub (realtime.rs): change events + replay ring.
+    pub(crate) realtime: realtime::RealtimeHub,
+    /// API rate limiter (security.rs): IP/project/credential
+    /// fixed-window budgets.
+    pub(crate) rate_limiter: Arc<security::RateLimiter>,
 }
 
 pub(crate) struct AuthConfig {
     pub(crate) enabled: bool,
     master_token: String,
     allowed_hosts: Vec<String>,
+    /// Single-domain fallback: serve apps at `/apps/<id>/` on the
+    /// apex origin instead of per-app subdomains (for servers
+    /// without wildcard DNS). All apps then share one origin —
+    /// see docs/deploy-daemon.md for the token risk trade-off.
+    pub(crate) single_domain: bool,
+    /// Public base URL (e.g. https://base.example.com) used to
+    /// build app entry URLs behind a reverse proxy.
+    pub(crate) public_url: Option<String>,
+    /// Exact origins allowed CORS access (empty = no CORS
+    /// headers at all; see security.rs).
+    pub(crate) cors_origins: Vec<String>,
+    pub(crate) rate_limits: security::RateLimits,
+}
+
+/// One project's SQLite connection pool (max 8 connections).
+/// WAL mode lets readers run in parallel; writers still
+/// serialize inside SQLite, but a slow field query no longer
+/// blocks every other project (or reader) behind a global lock.
+pub(crate) struct DbPool {
+    path: PathBuf,
+    inner: Mutex<DbPoolInner>,
+    available: std::sync::Condvar,
+    /// Serializes hot-path writers in-process. SQLite allows
+    /// one writer anyway; queuing here is cheaper than ten
+    /// connections colliding into busy-timeout backoff
+    /// (measured: doc upsert throughput fell 4x without it).
+    write_lock: Mutex<()>,
+}
+
+struct DbPoolInner {
+    idle: Vec<Connection>,
+    created: usize,
+}
+
+fn db_pool_max() -> usize {
+    std::env::var("JM_DB_POOL_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=32).contains(n))
+        .unwrap_or(8)
+}
+
+fn open_project_conn(path: &std::path::Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    // WAL + NORMAL: commits no longer fsync the whole journal
+    // per write (the old rollback-journal/FULL defaults capped
+    // doc upserts near 1k/s); durability window is the WAL
+    // checkpoint, the standard local-BaaS trade-off (same as
+    // logs.rs). busy_timeout absorbs writer contention inside
+    // the pool instead of surfacing SQLITE_BUSY.
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;
+         PRAGMA wal_autocheckpoint=10000;
+         PRAGMA journal_size_limit=67108864;
+         PRAGMA cache_size=-64000;
+         PRAGMA mmap_size=268435456;
+         PRAGMA temp_store=MEMORY;",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+impl DbPool {
+    fn checkout(&self) -> Result<Connection, String> {
+        let mut inner = self.inner.lock().expect("db pool");
+        loop {
+            if let Some(conn) = inner.idle.pop() {
+                return Ok(conn);
+            }
+            if inner.created < db_pool_max() {
+                inner.created += 1;
+                drop(inner);
+                return open_project_conn(&self.path).inspect_err(|_| {
+                    let mut inner = self.inner.lock().expect("db pool");
+                    inner.created -= 1;
+                    self.available.notify_one();
+                });
+            }
+            inner = self.available.wait(inner).expect("db pool");
+        }
+    }
+
+    fn checkin(&self, conn: Connection) {
+        let mut inner = self.inner.lock().expect("db pool");
+        inner.idle.push(conn);
+        self.available.notify_one();
+    }
+
+    /// Drop idle connections (last close checkpoints the WAL).
+    fn drain(&self) {
+        let mut inner = self.inner.lock().expect("db pool");
+        inner.created -= inner.idle.len();
+        inner.idle.clear();
+    }
 }
 
 impl AppState {
-    pub(crate) fn with_db<T>(
-        &self,
-        project: &str,
-        f: impl FnOnce(&Connection) -> Result<T, String>,
-    ) -> Result<T, (StatusCode, Json<ApiError>)> {
-        if !valid_project_id(project) {
-            return Err(err(StatusCode::BAD_REQUEST, "invalid project id"));
+    fn pool(&self, project: &str) -> Result<Arc<DbPool>, (StatusCode, Json<ApiError>)> {
+        if let Some(pool) = self.dbs.lock().expect("db mutex").get(project) {
+            return Ok(pool.clone());
         }
-        let mut dbs = self.dbs.lock().expect("db mutex");
-        if !dbs.contains_key(project) {
-            let dir = self.data_dir.join("projects");
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-            let conn = Connection::open(dir.join(format!("{project}.db")))
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-            conn.execute_batch(
+        let dir = self.data_dir.join("projects");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        let path = dir.join(format!("{project}.db"));
+        let conn = open_project_conn(&path)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS kv (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -144,13 +303,145 @@ impl AppState {
                     mime TEXT NOT NULL,
                     size INTEGER NOT NULL,
                     created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    email TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'member',
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+                );
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    id_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS auth_tokens (
+                    id_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    purpose TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    expires_at INTEGER NOT NULL,
+                    used_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS oauth_identities (
+                    provider TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    email TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    last_login_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                    PRIMARY KEY (provider, subject)
+                );
+                CREATE TABLE IF NOT EXISTS invite_codes (
+                    id TEXT PRIMARY KEY,
+                    code_hash TEXT NOT NULL UNIQUE,
+                    note TEXT NOT NULL DEFAULT '',
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
                 );",
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        // List ordering index: docs_list orders by
+        // (collection, updated_at, id); the PK only covers
+        // (collection, id), so large collections sorted per call.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_documents_list
+                ON documents(collection, updated_at, id);",
+        )
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        // Auth email verification column (added later): migrate
+        // existing project DBs; pre-existing users count as
+        // verified so an upgrade never locks anyone out.
+        let has_verified: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'email_verified_at'",
+                [],
+                |r| r.get::<_, i64>(0),
             )
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-            dbs.insert(project.to_string(), conn);
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if !has_verified {
+            let _ = conn.execute_batch(
+                "ALTER TABLE users ADD COLUMN email_verified_at INTEGER;
+                 UPDATE users SET email_verified_at = created_at;",
+            );
         }
-        f(dbs.get(project).expect("just inserted"))
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))
+        // FTS5 index (query.rs): creates the table and
+        // backfills legacy/restored DBs whose index is missing
+        // or out of sync.
+        query::ensure_schema(&conn).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let pool = Arc::new(DbPool {
+            path,
+            inner: Mutex::new(DbPoolInner {
+                idle: vec![conn],
+                created: 1,
+            }),
+            available: std::sync::Condvar::new(),
+            write_lock: Mutex::new(()),
+        });
+        let mut dbs = self.dbs.lock().expect("db mutex");
+        Ok(dbs.entry(project.to_string()).or_insert(pool).clone())
+    }
+
+    pub(crate) fn with_db<T>(
+        &self,
+        project: &str,
+        f: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, (StatusCode, Json<ApiError>)> {
+        self.with_db_inner(project, false, f)
+    }
+
+    /// `with_db` for hot-path mutations: takes the pool write
+    /// lock so concurrent writers queue in-process.
+    pub(crate) fn with_db_write<T>(
+        &self,
+        project: &str,
+        f: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, (StatusCode, Json<ApiError>)> {
+        self.with_db_inner(project, true, f)
+    }
+
+    fn with_db_inner<T>(
+        &self,
+        project: &str,
+        write: bool,
+        f: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, (StatusCode, Json<ApiError>)> {
+        if !valid_project_id(project) {
+            return Err(err(StatusCode::BAD_REQUEST, "invalid project id"));
+        }
+        let _gate = self.db_gate.read().expect("db gate");
+        let pool = self.pool(project)?;
+        let _write_guard = if write {
+            Some(pool.write_lock.lock().expect("db write lock"))
+        } else {
+            None
+        };
+        let conn = pool
+            .checkout()
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+        let result = f(&conn);
+        pool.checkin(conn);
+        result.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))
+    }
+
+    /// Evict a project's pool before its DB file is swapped or
+    /// deleted. The returned guard holds the write gate: all
+    /// in-flight `with_db` calls finish first and new ones wait
+    /// until the caller drops the guard after the file swap.
+    pub(crate) fn evict_db(&self, project: &str) -> std::sync::RwLockWriteGuard<'_, ()> {
+        let gate = self.db_gate.write().expect("db gate");
+        if let Some(pool) = self.dbs.lock().expect("db mutex").remove(project) {
+            pool.drain();
+        }
+        gate
     }
 }
 
@@ -159,6 +450,19 @@ pub(crate) fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ApiError>)
         status,
         Json(ApiError {
             error: msg.to_string(),
+            code: None,
+        }),
+    )
+}
+
+/// Like `err`, with a machine-readable code clients react to
+/// (e.g. "auth_required" -> the app shows its login gate).
+pub(crate) fn err_code(status: StatusCode, msg: &str, code: &str) -> (StatusCode, Json<ApiError>) {
+    (
+        status,
+        Json(ApiError {
+            error: msg.to_string(),
+            code: Some(code.to_string()),
         }),
     )
 }
@@ -169,7 +473,7 @@ pub(crate) fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<ApiError>)
 
 /// SHA-256 (FIPS 180-4), small self-contained implementation used only
 /// to derive app capability tokens from the master token.
-fn sha256_hex(input: &[u8]) -> String {
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -316,13 +620,20 @@ pub(crate) fn playground_manifest() -> AppManifest {
         version: String::new(),
         description: String::new(),
         entry: String::new(),
-        permissions: PLAYGROUND_PERMISSIONS.iter().map(|p| p.to_string()).collect(),
+        permissions: PLAYGROUND_PERMISSIONS
+            .iter()
+            .map(|p| p.to_string())
+            .collect(),
         icon: String::new(),
         color: String::new(),
         fetch_hosts: Vec::new(),
         schedules: Vec::new(),
         static_app: false,
         source: "playground".to_string(),
+        origin: String::new(),
+        require_auth: false,
+        ai_profiles: Vec::new(),
+        public_functions: Vec::new(),
     }
 }
 
@@ -361,15 +672,29 @@ async fn playground_token(
     }))
 }
 
-fn token_eq(a: &str, b: &str) -> bool {
-    // Lengths are not secret; compare contents in constant time.
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
+pub(crate) fn token_eq(a: &str, b: &str) -> bool {
+    // Constant time including length: compare SHA-256 digests
+    // (fixed 64 hex chars) with a branch-free fold, so neither
+    // content nor length leaks through timing.
+    let (ha, hb) = (sha256_hex(a.as_bytes()), sha256_hex(b.as_bytes()));
+    ha.bytes()
+        .zip(hb.bytes())
         .fold(0u8, |acc, (x, y)| acc | (x ^ y))
         == 0
+}
+
+/// File ids are single path components generated by the daemon
+/// (`<millis>-<sanitized name>`). Anything else — separators
+/// (including Windows `\`), drive/absolute forms, dot segments —
+/// is rejected before the id ever reaches a filesystem join.
+pub(crate) fn valid_file_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 255
+        && id != "."
+        && id != ".."
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Scan `<apps-dir>/*/manifest.json`. Invalid manifests are skipped.
@@ -379,7 +704,9 @@ pub(crate) fn scan_manifests(apps_dir: &std::path::Path) -> Vec<AppManifest> {
 
 /// Like `scan_manifests`, but stamps where the app lives: the repo
 /// apps dir is always "builtin" (a package cannot claim otherwise),
-/// the user area is "user" unless the manifest says "ai".
+/// the user area keeps the daemon-stamped install source
+/// ("user"/"ai"/"mcp"/"store"/"url"/"github"; install funnel
+/// overwrites whatever the package claimed).
 pub(crate) fn scan_manifests_as(apps_dir: &std::path::Path, source: &str) -> Vec<AppManifest> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(apps_dir) else {
@@ -395,9 +722,10 @@ pub(crate) fn scan_manifests_as(apps_dir: &std::path::Path, source: &str) -> Vec
                 if source == "builtin" {
                     m.source = "builtin".to_string();
                 } else if !source.is_empty()
-                    && m.source != "ai"
-                    && m.source != "user"
-                    && m.source != "mcp"
+                    && !matches!(
+                        m.source.as_str(),
+                        "ai" | "user" | "mcp" | "store" | "url" | "github"
+                    )
                 {
                     m.source = source.to_string();
                 }
@@ -533,7 +861,7 @@ pub(crate) fn app_info(state: &AppState, m: &AppManifest, headers: &HeaderMap) -
         "partial"
     };
     AppInfo {
-        entry_url: app_origin_url(&m.id, headers),
+        entry_url: app_origin_url_for(state, &m.id, headers),
         built: app_web_root(state, &m.id).is_some(),
         id: m.id.clone(),
         name: m.name.clone(),
@@ -548,10 +876,13 @@ pub(crate) fn app_info(state: &AppState, m: &AppManifest, headers: &HeaderMap) -
         } else {
             m.source.clone()
         },
+        origin: m.origin.clone(),
         fetch_hosts: m.fetch_hosts.clone(),
         approved_permissions: approved,
         pending_permissions: pending,
         approval_state: approval_state.to_string(),
+        require_auth: auth::require_auth(state, &m.id),
+        ai_profiles: m.ai_profiles.clone(),
     }
 }
 
@@ -596,10 +927,9 @@ pub(crate) fn app_host_label(name: &str, allowed: &[String]) -> Option<String> {
         .strip_suffix(".localhost")
         .map(str::to_string)
         .or_else(|| {
-            allowed.iter().find_map(|domain| {
-                name.strip_suffix(&format!(".{domain}"))
-                    .map(str::to_string)
-            })
+            allowed
+                .iter()
+                .find_map(|domain| name.strip_suffix(&format!(".{domain}")).map(str::to_string))
         })?;
     if !label.contains('.') && valid_project_id(&label) {
         Some(label)
@@ -611,6 +941,26 @@ pub(crate) fn app_host_label(name: &str, allowed: &[String]) -> Option<String> {
 /// Absolute origin URL for one app, based on how the caller
 /// reached the daemon (loopback -> `<app>.localhost`, custom
 /// allowed domain -> `<app>.<domain>`).
+pub(crate) fn app_origin_url_for(state: &AppState, app: &str, headers: &HeaderMap) -> String {
+    if state.auth.single_domain {
+        if let Some(public) = &state.auth.public_url {
+            return format!("{}/apps/{app}/", public.trim_end_matches('/'));
+        }
+        let (name, port) = parse_host(headers).unwrap_or_else(|| ("127.0.0.1".into(), Some(8787)));
+        return match port {
+            Some(port) => format!("http://{name}:{port}/apps/{app}/"),
+            None => format!("http://{name}/apps/{app}/"),
+        };
+    }
+    if let Some(public) = &state.auth.public_url {
+        // https://base.example.com -> https://<app>.base.example.com
+        if let Some((scheme, host)) = public.trim_end_matches('/').split_once("://") {
+            return format!("{scheme}://{app}.{host}/");
+        }
+    }
+    app_origin_url(app, headers)
+}
+
 pub(crate) fn app_origin_url(app: &str, headers: &HeaderMap) -> String {
     let (name, port) = parse_host(headers).unwrap_or_else(|| ("127.0.0.1".into(), Some(8787)));
     let base = if name == "127.0.0.1" || name == "::1" || name == "localhost" {
@@ -656,7 +1006,11 @@ async fn app_origin(State(state): State<AppState>, req: Request, next: Next) -> 
         return next.run(req).await;
     };
     let path = req.uri().path().to_string();
-    if path.starts_with("/api/") || path == "/health" {
+    if path.starts_with("/api/")
+        || path == "/health"
+        || path.starts_with("/console")
+        || path.starts_with("/auth/")
+    {
         return next.run(req).await;
     }
     if label.starts_with("draft-") {
@@ -721,6 +1075,9 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
                 "collections" => "data.collections",
                 "files" => "files",
                 "jobs" => "tasks",
+                "backups" => "data.backup",
+                "webhooks" => "webhooks",
+                "mail" => "mail.send",
                 _ => return err(StatusCode::NOT_FOUND, "not found").into_response(),
             };
             (*project, required)
@@ -732,6 +1089,20 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
     };
     if token_eq(&token, &state.auth.master_token) {
         return next.run(req).await;
+    }
+    // API key: project-bound + scope-checked; bypasses the
+    // require_auth user gate (machine credential, see apikeys.rs).
+    match apikeys::authenticate_key(&state, &token) {
+        apikeys::KeyAuth::Ok(info) => {
+            return match apikeys::authorize_project_key(&state, &info, project, required) {
+                Ok(()) => next.run(req).await,
+                Err(e) => e.into_response(),
+            };
+        }
+        apikeys::KeyAuth::Invalid(msg) => {
+            return err(StatusCode::UNAUTHORIZED, msg).into_response();
+        }
+        apikeys::KeyAuth::NotAKey => {}
     }
     // App token: must belong to the app whose id == project, and the
     // manifest must declare the required permission. Draft (preview)
@@ -754,6 +1125,11 @@ async fn data_auth(State(state): State<AppState>, req: Request, next: Next) -> R
                     "permission not declared in app manifest",
                 )
                 .into_response();
+            }
+            // require_auth projects additionally need a logged-in
+            // end user (master token above bypasses this gate).
+            if let Err(e) = auth::enforce_user(&state, project, req.headers()) {
+                return e.into_response();
             }
             return next.run(req).await;
         }
@@ -787,16 +1163,47 @@ pub(crate) fn authenticate(state: &AppState, token: &str) -> Caller {
 /// master token, or an app token whose manifest declares `ai.chat`.
 /// Unlike data routes there is no project binding — the gateway is
 /// a shared base capability, gated purely by the permission.
-async fn ai_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn ai_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if !state.auth.enabled {
+        req.extensions_mut().insert(ai::AiCaller::Anonymous);
         return next.run(req).await;
     }
     let Some(token) = request_token(&req) else {
         return err(StatusCode::UNAUTHORIZED, "missing capability token").into_response();
     };
+    // API key with ai.chat scope (bypasses require_auth, see apikeys.rs).
+    match apikeys::authenticate_key(&state, &token) {
+        apikeys::KeyAuth::Ok(info) => {
+            return match apikeys::authorize_ai_key(&state, &info) {
+                Ok(()) => {
+                    req.extensions_mut().insert(ai::AiCaller::ApiKey {
+                        project: info.project.clone(),
+                    });
+                    next.run(req).await
+                }
+                Err(e) => e.into_response(),
+            };
+        }
+        apikeys::KeyAuth::Invalid(msg) => {
+            return err(StatusCode::UNAUTHORIZED, msg).into_response();
+        }
+        apikeys::KeyAuth::NotAKey => {}
+    }
     match authenticate(&state, &token) {
-        Caller::Master => next.run(req).await,
-        Caller::App(m) if permission_granted(&m.permissions, "ai.chat") => next.run(req).await,
+        Caller::Master => {
+            req.extensions_mut().insert(ai::AiCaller::Master);
+            next.run(req).await
+        }
+        Caller::App(m) if permission_granted(&m.permissions, "ai.chat") => {
+            if let Err(e) = auth::enforce_user(&state, &m.id, req.headers()) {
+                return e.into_response();
+            }
+            req.extensions_mut().insert(ai::AiCaller::App {
+                id: m.id.clone(),
+                ai_profiles: m.ai_profiles.clone(),
+            });
+            next.run(req).await
+        }
         Caller::App(_) => err(
             StatusCode::FORBIDDEN,
             "permission ai.chat not declared in app manifest",
@@ -897,15 +1304,19 @@ fn ai_provider_hint(origin: Option<&str>) -> String {
 }
 
 async fn ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> {
-    match load_ai_config(&state.data_dir) {
-        Some(cfg) => {
-            let origin = ai_origin(&cfg.base_url);
+    let (profiles, default_profile) = ai::load_profiles(&state.data_dir);
+    let names: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+    match profiles.iter().find(|p| p.name == default_profile) {
+        Some(p) => {
+            let origin = ai_origin(&p.cfg.base_url);
             Json(AiStatusResponse {
                 configured: true,
-                model: Some(cfg.model),
+                model: Some(p.cfg.model.clone()),
                 provider_hint: ai_provider_hint(Some(&origin)),
                 base_url_origin: Some(origin),
-                has_api_key: !cfg.api_key.is_empty(),
+                has_api_key: !p.cfg.api_key.is_empty(),
+                default_profile,
+                profiles: names,
             })
         }
         None => Json(AiStatusResponse {
@@ -914,6 +1325,8 @@ async fn ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> {
             base_url_origin: None,
             has_api_key: false,
             provider_hint: ai_provider_hint(None),
+            default_profile,
+            profiles: names,
         }),
     }
 }
@@ -947,14 +1360,60 @@ fn read_ai_file(data_dir: &std::path::Path) -> (String, String, String, u64) {
     (get("base_url"), get("model"), get("api_key"), timeout_secs)
 }
 
+/// Saved named profiles from ai.json (raw, keys included) for
+/// config read/write. Response shaping strips the keys.
+fn read_ai_profiles(data_dir: &std::path::Path) -> (Vec<jm_contracts::AiProfileConfig>, String) {
+    let mut profiles = Vec::new();
+    let mut default_profile = "default".to_string();
+    if let Ok(raw) = std::fs::read_to_string(data_dir.join("ai.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(d) = v.get("default_profile").and_then(|x| x.as_str()) {
+                if !d.trim().is_empty() {
+                    default_profile = d.trim().to_string();
+                }
+            }
+            if let Some(list) = v.get("profiles").and_then(|x| x.as_array()) {
+                for entry in list {
+                    let get = |k: &str| {
+                        entry
+                            .get(k)
+                            .and_then(|x| x.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    };
+                    profiles.push(jm_contracts::AiProfileConfig {
+                        name: get("name"),
+                        base_url: get("base_url"),
+                        model: get("model"),
+                        api_key: get("api_key"),
+                        has_api_key: false,
+                    });
+                }
+            }
+        }
+    }
+    (profiles, default_profile)
+}
+
 fn ai_config_response(data_dir: &std::path::Path) -> AiConfigResponse {
     let (base_url, model, api_key, _) = read_ai_file(data_dir);
+    let (profiles, default_profile) = read_ai_profiles(data_dir);
     AiConfigResponse {
-        configured: load_ai_config(data_dir).is_some(),
+        configured: !ai::load_profiles(data_dir).0.is_empty(),
         base_url,
         model,
         has_api_key: !api_key.is_empty(),
         env_override: ai_env_override(),
+        profiles: profiles
+            .into_iter()
+            .map(|mut p| {
+                p.has_api_key = !p.api_key.is_empty();
+                p.api_key = String::new();
+                p
+            })
+            .collect(),
+        default_profile,
     }
 }
 
@@ -964,8 +1423,10 @@ async fn ai_config_get(State(state): State<AppState>) -> Json<AiConfigResponse> 
 }
 
 /// `POST /api/ai/config` (master only): write `<data-dir>/ai.json`
-/// (0600 on Unix). Empty api_key keeps the previously saved key.
-/// Takes effect on the next request (config is read per request).
+/// (0600 on Unix). Empty api_key keeps the previously saved key
+/// (per profile too). `profiles: None` leaves saved profiles
+/// untouched; `default_profile` picks the default. Takes effect
+/// on the next request (config is read per request).
 async fn ai_config_post(
     State(state): State<AppState>,
     Json(req): Json<AiConfigRequest>,
@@ -987,26 +1448,106 @@ async fn ai_config_post(
     } else {
         req.api_key.trim().to_string()
     };
+    let (saved_profiles, saved_default) = read_ai_profiles(&state.data_dir);
+    let profiles = match &req.profiles {
+        None => saved_profiles.clone(),
+        Some(list) => {
+            if list.len() > 16 {
+                return Err(err(StatusCode::BAD_REQUEST, "AI profile 最多 16 个"));
+            }
+            let mut out = Vec::new();
+            for p in list {
+                let name = p.name.trim().to_string();
+                let p_url = p.base_url.trim().trim_end_matches('/').to_string();
+                let p_model = p.model.trim().to_string();
+                if name.is_empty()
+                    || name == "default"
+                    || out
+                        .iter()
+                        .any(|x: &jm_contracts::AiProfileConfig| x.name == name)
+                {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "AI profile 名称须非空、唯一且不能叫 default",
+                    ));
+                }
+                if !(p_url.starts_with("http://") || p_url.starts_with("https://"))
+                    || p_model.is_empty()
+                {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        &format!("AI profile「{name}」的 base_url/model 不完整"),
+                    ));
+                }
+                let key = if p.api_key.trim().is_empty() {
+                    saved_profiles
+                        .iter()
+                        .find(|x| x.name == name)
+                        .map(|x| x.api_key.clone())
+                        .unwrap_or_default()
+                } else {
+                    p.api_key.trim().to_string()
+                };
+                out.push(jm_contracts::AiProfileConfig {
+                    name,
+                    base_url: p_url,
+                    model: p_model,
+                    api_key: key,
+                    has_api_key: false,
+                });
+            }
+            out
+        }
+    };
+    let default_profile = req
+        .default_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&saved_default)
+        .to_string();
+    if default_profile != "default" && !profiles.iter().any(|p| p.name == default_profile) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!("默认 AI profile「{default_profile}」不存在"),
+        ));
+    }
     let body = serde_json::json!({
         "base_url": base_url,
         "model": model,
         "api_key": api_key,
         "timeout_secs": timeout_secs,
+        "default_profile": default_profile,
+        "profiles": profiles.iter().map(|p| serde_json::json!({
+            "name": p.name, "base_url": p.base_url,
+            "model": p.model, "api_key": p.api_key,
+        })).collect::<Vec<_>>(),
     });
     let _ = std::fs::create_dir_all(&state.data_dir);
     let path = state.data_dir.join("ai.json");
-    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&body).unwrap()))
-        .map_err(|e| {
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("写入 ai.json 失败：{e}"),
-            )
-        })?;
+    std::fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+    )
+    .map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("写入 ai.json 失败：{e}"),
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
+    logs::emit(
+        &state,
+        "info",
+        "console",
+        None,
+        "AI 模型配置已更新",
+        serde_json::json!({ "model": model, "profiles": profiles.len() }),
+    );
     Ok(Json(ai_config_response(&state.data_dir)))
 }
 
@@ -1014,10 +1555,10 @@ pub(crate) const AI_NOT_CONFIGURED: &str = "AI 网关尚未配置模型：请在
     base_url/model/api_key，或设置环境变量 JM_AI_BASE_URL/JM_AI_MODEL/JM_AI_API_KEY 后重试\
     （支持 OpenAI 兼容接口与本地 Ollama，如 http://127.0.0.1:11434/v1）";
 
-async fn ai_chat(
-    State(state): State<AppState>,
-    Json(req): Json<AiChatRequest>,
-) -> Result<Json<AiChatResponse>, (StatusCode, Json<ApiError>)> {
+/// Shared chat-request validation; returns (temperature, max_tokens).
+pub(crate) fn validate_ai_chat(
+    req: &AiChatRequest,
+) -> Result<(f64, u32), (StatusCode, Json<ApiError>)> {
     if req.messages.is_empty() || req.messages.len() > 64 {
         return Err(err(StatusCode::BAD_REQUEST, "messages 数量须在 1..=64"));
     }
@@ -1046,26 +1587,79 @@ async fn ai_chat(
     if max_tokens == 0 || max_tokens > 8192 {
         return Err(err(StatusCode::BAD_REQUEST, "max_tokens 须在 1..=8192"));
     }
-    let Some(cfg) = load_ai_config(&state.data_dir) else {
-        return Err(err(StatusCode::SERVICE_UNAVAILABLE, AI_NOT_CONFIGURED));
-    };
-    let model = cfg.model.clone();
+    Ok((temperature, max_tokens))
+}
+
+async fn ai_chat(
+    State(state): State<AppState>,
+    axum::extract::Extension(caller): axum::extract::Extension<ai::AiCaller>,
+    Json(req): Json<AiChatRequest>,
+) -> Result<Json<AiChatResponse>, (StatusCode, Json<ApiError>)> {
+    let (temperature, max_tokens) = validate_ai_chat(&req)?;
+    let profile = ai::resolve_profile(&state, &caller, req.profile.as_deref())?;
+    let prompt_text = req
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let model = profile.cfg.model.clone();
     let payload = serde_json::json!({
-        "model": cfg.model,
+        "model": profile.cfg.model,
         "messages": req.messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": false,
     });
+    let cfg = profile.cfg;
+    let started = std::time::Instant::now();
     let result = tokio::task::spawn_blocking(move || ai_upstream(&cfg, &payload)).await;
+    let latency_ms = started.elapsed().as_millis() as i64;
+    let record = |ok: bool, error: &str, usage: ai::TokenUsage| {
+        ai::record_usage(
+            &state,
+            &ai::UsageRecord {
+                caller: &caller,
+                profile: &profile.name,
+                model: &model,
+                stream: false,
+                ok,
+                error,
+                usage,
+                latency_ms,
+            },
+        );
+    };
     match result {
-        Ok(Ok(content)) => Ok(Json(AiChatResponse { content, model })),
-        Ok(Err((status, msg))) => Err(err(status, &msg)),
-        Err(e) => Err(err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("AI 网关内部错误：{e}"),
-        )),
+        Ok(Ok(up)) => {
+            let usage = up.usage.unwrap_or(ai::TokenUsage {
+                prompt: ai::estimate_tokens(&prompt_text),
+                completion: ai::estimate_tokens(&up.content),
+                from_upstream: false,
+            });
+            record(true, "", usage);
+            Ok(Json(AiChatResponse {
+                content: up.content,
+                model,
+            }))
+        }
+        Ok(Err((status, msg))) => {
+            record(false, &msg, ai::TokenUsage::default());
+            Err(err(status, &msg))
+        }
+        Err(e) => {
+            let msg = format!("AI 网关内部错误：{e}");
+            record(false, &msg, ai::TokenUsage::default());
+            Err(err(StatusCode::INTERNAL_SERVER_ERROR, &msg))
+        }
     }
+}
+
+/// Non-streaming upstream result: reply text + provider usage
+/// when the response carried one.
+pub(crate) struct AiUpstreamResult {
+    pub(crate) content: String,
+    pub(crate) usage: Option<ai::TokenUsage>,
 }
 
 /// Blocking upstream call (spawn_blocking). Errors are explicit:
@@ -1074,7 +1668,7 @@ async fn ai_chat(
 pub(crate) fn ai_upstream(
     cfg: &AiConfig,
     payload: &serde_json::Value,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<AiUpstreamResult, (StatusCode, String)> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(cfg.timeout_secs)))
         .http_status_as_error(false)
@@ -1100,7 +1694,12 @@ pub(crate) fn ai_upstream(
         }
     })?;
     let status = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(8 * 1024 * 1024)
+        .read_to_string()
+        .unwrap_or_default();
     if !(200..300).contains(&status) {
         let detail = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
@@ -1145,7 +1744,10 @@ pub(crate) fn ai_upstream(
             "AI 接口未返回有效文本内容".to_string(),
         ));
     }
-    Ok(text)
+    Ok(AiUpstreamResult {
+        usage: ai::usage_from_upstream(&parsed),
+        content: text,
+    })
 }
 
 async fn health() -> Json<HealthResponse> {
@@ -1156,16 +1758,44 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+/// Optional list paging (`?limit=&offset=`). Absent limit keeps
+/// the historical full-list behaviour (apps like bitable load
+/// whole collections); present limit is capped so a list call
+/// can never accidentally stream 100k documents (slice 26).
+#[derive(serde::Deserialize, Default)]
+struct ListPaging {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+impl ListPaging {
+    fn sql(&self) -> Result<(i64, i64), (StatusCode, Json<ApiError>)> {
+        let limit = self.limit.unwrap_or(-1);
+        let offset = self.offset.unwrap_or(0);
+        if limit != -1 && !(1..=10_000).contains(&limit) {
+            return Err(err(StatusCode::BAD_REQUEST, "limit must be 1..=10000"));
+        }
+        if offset < 0 {
+            return Err(err(StatusCode::BAD_REQUEST, "offset must be >= 0"));
+        }
+        Ok((limit, offset))
+    }
+}
+
 async fn kv_list(
     State(state): State<AppState>,
     Path(project): Path<String>,
+    Query(paging): Query<ListPaging>,
 ) -> Result<Json<KvListResponse>, (StatusCode, Json<ApiError>)> {
+    let (limit, offset) = paging.sql()?;
     let keys = state.with_db(&project, |conn| {
         let mut stmt = conn
-            .prepare("SELECT key FROM kv ORDER BY key")
+            .prepare_cached("SELECT key FROM kv ORDER BY key LIMIT ?1 OFFSET ?2")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map(rusqlite::params![limit, offset], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
@@ -1178,11 +1808,11 @@ async fn kv_get(
     Path((project, key)): Path<(String, String)>,
 ) -> Result<Json<KvEntry>, (StatusCode, Json<ApiError>)> {
     let raw = state.with_db(&project, |conn| {
-        conn.query_row("SELECT value FROM kv WHERE key = ?1", [&key], |row| {
-            row.get::<_, String>(0)
-        })
-        .optional()
-        .map_err(|e| e.to_string())
+        conn.prepare_cached("SELECT value FROM kv WHERE key = ?1")
+            .map_err(|e| e.to_string())?
+            .query_row([&key], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(|e| e.to_string())
     })?;
     match raw {
         Some(raw) => Ok(Json(KvEntry {
@@ -1194,13 +1824,18 @@ async fn kv_get(
     }
 }
 
-async fn kv_put(
-    State(state): State<AppState>,
-    Path((project, key)): Path<(String, String)>,
-    Json(req): Json<KvPutRequest>,
-) -> Result<Json<KvEntry>, (StatusCode, Json<ApiError>)> {
-    let raw = req.value.to_string();
-    state.with_db(&project, |conn| {
+/// Write one KV entry and publish the realtime event. Every KV
+/// writer (data API, console, functions, MCP) goes through here
+/// so subscribers never miss a change.
+pub(crate) fn kv_set(
+    state: &AppState,
+    project: &str,
+    key: &str,
+    value: &serde_json::Value,
+    origin: Option<&str>,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let raw = value.to_string();
+    state.with_db_write(project, |conn| {
         conn.execute(
             "INSERT INTO kv (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = unixepoch()",
@@ -1209,6 +1844,34 @@ async fn kv_put(
         .map_err(|e| e.to_string())?;
         Ok(())
     })?;
+    realtime::publish_kv(state, project, key, Some(value), origin);
+    Ok(())
+}
+
+pub(crate) fn kv_remove(
+    state: &AppState,
+    project: &str,
+    key: &str,
+    origin: Option<&str>,
+) -> Result<bool, (StatusCode, Json<ApiError>)> {
+    let deleted = state.with_db_write(project, |conn| {
+        conn.execute("DELETE FROM kv WHERE key = ?1", [key])
+            .map_err(|e| e.to_string())
+    })?;
+    if deleted > 0 {
+        realtime::publish_kv(state, project, key, None, origin);
+    }
+    Ok(deleted > 0)
+}
+
+async fn kv_put(
+    State(state): State<AppState>,
+    Path((project, key)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(req): Json<KvPutRequest>,
+) -> Result<Json<KvEntry>, (StatusCode, Json<ApiError>)> {
+    let origin = realtime::client_origin(&headers);
+    kv_set(&state, &project, &key, &req.value, origin.as_deref())?;
     Ok(Json(KvEntry {
         project,
         key,
@@ -1219,15 +1882,13 @@ async fn kv_put(
 async fn kv_delete(
     State(state): State<AppState>,
     Path((project, key)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let deleted = state.with_db(&project, |conn| {
-        conn.execute("DELETE FROM kv WHERE key = ?1", [&key])
-            .map_err(|e| e.to_string())
-    })?;
-    if deleted == 0 {
-        Err(err(StatusCode::NOT_FOUND, "key not found"))
-    } else {
+    let origin = realtime::client_origin(&headers);
+    if kv_remove(&state, &project, &key, origin.as_deref())? {
         Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err(StatusCode::NOT_FOUND, "key not found"))
     }
 }
 
@@ -1246,14 +1907,21 @@ fn check_collection(collection: &str) -> Result<(), (StatusCode, Json<ApiError>)
 async fn docs_list(
     State(state): State<AppState>,
     Path((project, collection)): Path<(String, String)>,
+    Query(paging): Query<ListPaging>,
 ) -> Result<Json<CollectionListResponse>, (StatusCode, Json<ApiError>)> {
     check_collection(&collection)?;
+    let (limit, offset) = paging.sql()?;
     let documents = state.with_db(&project, |conn| {
         let mut stmt = conn
-            .prepare("SELECT doc FROM documents WHERE collection = ?1 ORDER BY updated_at, id")
+            .prepare_cached(
+                "SELECT doc FROM documents WHERE collection = ?1 \
+                 ORDER BY updated_at, id LIMIT ?2 OFFSET ?3",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([&collection], |row| row.get::<_, String>(0))
+            .query_map(rusqlite::params![collection, limit, offset], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(|e| e.to_string())?;
         rows.map(|r| {
             r.map_err(|e| e.to_string())
@@ -1274,11 +1942,13 @@ async fn doc_get(
 ) -> Result<Json<DocumentResponse>, (StatusCode, Json<ApiError>)> {
     check_collection(&collection)?;
     let raw = state.with_db(&project, |conn| {
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT doc FROM documents WHERE collection = ?1 AND id = ?2",
-            rusqlite::params![collection, id],
-            |row| row.get::<_, String>(0),
         )
+        .map_err(|e| e.to_string())?
+        .query_row(rusqlite::params![collection, id], |row| {
+            row.get::<_, String>(0)
+        })
         .optional()
         .map_err(|e| e.to_string())
     })?;
@@ -1300,25 +1970,101 @@ pub(crate) fn upsert_doc(
     id: &str,
     document: &serde_json::Value,
 ) -> Result<(), (StatusCode, Json<ApiError>)> {
+    upsert_doc_origin(state, project, collection, id, document, None)
+}
+
+/// Upsert + realtime event (created vs updated distinguished).
+/// Every document writer goes through here.
+pub(crate) fn upsert_doc_origin(
+    state: &AppState,
+    project: &str,
+    collection: &str,
+    id: &str,
+    document: &serde_json::Value,
+    origin: Option<&str>,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
     let raw = document.to_string();
-    state.with_db(project, |conn| {
-        conn.execute(
-            "INSERT INTO documents (collection, id, doc) VALUES (?1, ?2, ?3)
-             ON CONFLICT(collection, id) DO UPDATE SET doc = ?3, updated_at = unixepoch()",
-            rusqlite::params![collection, id, raw],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })
+    let created = state.with_db_write(project, |conn| {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE collection = ?1 AND id = ?2)",
+                rusqlite::params![collection, id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let rowid: i64 = conn
+            .prepare_cached(
+                "INSERT INTO documents (collection, id, doc) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(collection, id) DO UPDATE SET doc = ?3, updated_at = unixepoch()
+                 RETURNING rowid",
+            )
+            .map_err(|e| e.to_string())?
+            .query_row(rusqlite::params![collection, id, raw], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        query::index_upsert(conn, rowid, collection, id, document)?;
+        Ok(!exists)
+    })?;
+    realtime::publish_doc(
+        state,
+        project,
+        collection,
+        id,
+        Some(document),
+        created,
+        origin,
+    );
+    Ok(())
+}
+
+pub(crate) fn remove_doc(
+    state: &AppState,
+    project: &str,
+    collection: &str,
+    id: &str,
+    origin: Option<&str>,
+) -> Result<bool, (StatusCode, Json<ApiError>)> {
+    let deleted = state.with_db_write(project, |conn| {
+        let rowid: Option<i64> = conn
+            .query_row(
+                "SELECT rowid FROM documents WHERE collection = ?1 AND id = ?2",
+                rusqlite::params![collection, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM documents WHERE collection = ?1 AND id = ?2",
+                rusqlite::params![collection, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(rowid) = rowid {
+            query::index_remove(conn, rowid)?;
+        }
+        Ok(deleted)
+    })?;
+    if deleted > 0 {
+        realtime::publish_doc(state, project, collection, id, None, false, origin);
+    }
+    Ok(deleted > 0)
 }
 
 async fn doc_put(
     State(state): State<AppState>,
     Path((project, collection, id)): Path<(String, String, String)>,
+    headers: HeaderMap,
     Json(document): Json<serde_json::Value>,
 ) -> Result<Json<DocumentResponse>, (StatusCode, Json<ApiError>)> {
     check_collection(&collection)?;
-    upsert_doc(&state, &project, &collection, &id, &document)?;
+    let origin = realtime::client_origin(&headers);
+    upsert_doc_origin(
+        &state,
+        &project,
+        &collection,
+        &id,
+        &document,
+        origin.as_deref(),
+    )?;
     Ok(Json(DocumentResponse {
         project,
         collection,
@@ -1330,6 +2076,7 @@ async fn doc_put(
 async fn doc_create(
     State(state): State<AppState>,
     Path((project, collection)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(document): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<DocumentResponse>), (StatusCode, Json<ApiError>)> {
     check_collection(&collection)?;
@@ -1339,7 +2086,21 @@ async fn doc_create(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("doc-{}", unix_millis()));
-    upsert_doc(&state, &project, &collection, &id, &document)?;
+    if id == "query" || id == "search" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "document id is reserved (query/search)",
+        ));
+    }
+    let origin = realtime::client_origin(&headers);
+    upsert_doc_origin(
+        &state,
+        &project,
+        &collection,
+        &id,
+        &document,
+        origin.as_deref(),
+    )?;
     Ok((
         StatusCode::CREATED,
         Json(DocumentResponse {
@@ -1354,19 +2115,14 @@ async fn doc_create(
 async fn doc_delete(
     State(state): State<AppState>,
     Path((project, collection, id)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     check_collection(&collection)?;
-    let deleted = state.with_db(&project, |conn| {
-        conn.execute(
-            "DELETE FROM documents WHERE collection = ?1 AND id = ?2",
-            rusqlite::params![collection, id],
-        )
-        .map_err(|e| e.to_string())
-    })?;
-    if deleted == 0 {
-        Err(err(StatusCode::NOT_FOUND, "document not found"))
-    } else {
+    let origin = realtime::client_origin(&headers);
+    if remove_doc(&state, &project, &collection, &id, origin.as_deref())? {
         Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(err(StatusCode::NOT_FOUND, "document not found"))
     }
 }
 
@@ -1446,8 +2202,13 @@ async fn file_upload(
         ),
         _ => ("application/octet-stream".to_string(), req.data.as_str()),
     };
-    let bytes =
-        decode_base64(b64).ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid base64 data"))?;
+    // Base64 decode of a multi-MB payload is CPU work; keep it
+    // off the async workers so one upload cannot stall others.
+    let b64_owned = b64.to_string();
+    let bytes = tokio::task::spawn_blocking(move || decode_base64(&b64_owned))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid base64 data"))?;
     let mime = mime_for(&req.name, &mime_hint);
     let safe_name: String = req
         .name
@@ -1465,11 +2226,13 @@ async fn file_upload(
         .data_dir
         .join("projects")
         .join(format!("{project}-files"));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-    std::fs::write(dir.join(&id), &bytes)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     let size = bytes.len() as u64;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    tokio::fs::write(dir.join(&id), &bytes)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
     state.with_db(&project, |conn| {
         conn.execute(
             "INSERT INTO files (id, name, mime, size) VALUES (?1, ?2, ?3, ?4)",
@@ -1494,7 +2257,7 @@ async fn file_get(
     State(state): State<AppState>,
     Path((project, id)): Path<(String, String)>,
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
-    if !valid_project_id(&project) || id.contains('/') || id.contains("..") {
+    if !valid_project_id(&project) || !valid_file_id(&id) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid file id"));
     }
     let meta = state.with_db(&project, |conn| {
@@ -1512,12 +2275,172 @@ async fn file_get(
         .join("projects")
         .join(format!("{project}-files"))
         .join(&id);
-    let bytes =
-        std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "file content missing"))?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "file content missing"))?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .body(Body::from(bytes))
         .expect("response"))
+}
+
+/// Delete a project file (metadata row + bytes). Gated by the same
+/// `files` permission as upload/download via data_auth; apps use
+/// it to clean up attachments (night slice 17, notes images).
+async fn file_delete(
+    State(state): State<AppState>,
+    Path((project, id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    if !valid_project_id(&project) || !valid_file_id(&id) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid file id"));
+    }
+    let removed = state.with_db(&project, |conn| {
+        conn.execute("DELETE FROM files WHERE id = ?1", [&id])
+            .map_err(|e| e.to_string())
+    })?;
+    if removed == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "file not found"));
+    }
+    let path = state
+        .data_dir
+        .join("projects")
+        .join(format!("{project}-files"))
+        .join(&id);
+    // Bytes may already be gone (manual cleanup); the metadata row
+    // is the source of truth, so a missing file is not an error.
+    let _ = std::fs::remove_file(&path);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Orphan attachment scan (night slice 22): project files whose
+/// id appears in no document and no KV value. Attachment values
+/// in app data carry the file URL (`/api/projects/{p}/files/{id}`)
+/// or the bare id, so a substring check over the stored JSON is
+/// the reference test. Read-only; cleanup re-scans server-side
+/// and only deletes ids that are still orphaned, so a file that
+/// became referenced between scan and confirm is never deleted.
+fn orphan_files(
+    state: &AppState,
+    project: &str,
+) -> Result<Vec<(String, String, i64, i64)>, (StatusCode, Json<ApiError>)> {
+    state.with_db(project, |conn| {
+        let mut stmt = conn
+            .prepare("SELECT id, name, size, created_at FROM files ORDER BY created_at, id")
+            .map_err(|e| e.to_string())?;
+        let files = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut haystack = String::new();
+        for table in ["documents", "kv"] {
+            let col = if table == "documents" { "doc" } else { "value" };
+            let mut stmt = conn
+                .prepare(&format!("SELECT {col} FROM {table}"))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                haystack.push_str(&row.map_err(|e| e.to_string())?);
+                haystack.push('\n');
+            }
+        }
+        Ok(files
+            .into_iter()
+            .filter(|(id, _, _, _)| !haystack.contains(id.as_str()))
+            .collect())
+    })
+}
+
+async fn file_orphan_scan(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    if !valid_project_id(&project) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid project id"));
+    }
+    let orphans = orphan_files(&state, &project)?;
+    let total: i64 = orphans.iter().map(|o| o.2).sum();
+    Ok(Json(serde_json::json!({
+        "orphans": orphans.iter().map(|(id, name, size, created)| serde_json::json!({
+            "id": id,
+            "filename": name,
+            "size": size,
+            "updatedAt": created,
+        })).collect::<Vec<_>>(),
+        "totalBytes": total,
+    })))
+}
+
+async fn file_orphan_cleanup(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    if !valid_project_id(&project) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid project id"));
+    }
+    let wanted: std::collections::HashSet<String> = req
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if wanted.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "ids 必填（扫描结果中的文件 id）",
+        ));
+    }
+    // Re-scan: only ids still orphaned right now are deleted.
+    let orphans = orphan_files(&state, &project)?;
+    let targets: Vec<(String, i64)> = orphans
+        .into_iter()
+        .filter(|(id, _, _, _)| wanted.contains(id))
+        .map(|(id, _, size, _)| (id, size))
+        .collect();
+    let freed: i64 = targets.iter().map(|t| t.1).sum();
+    let ids: Vec<String> = targets.iter().map(|t| t.0.clone()).collect();
+    state.with_db(&project, |conn| {
+        for id in &ids {
+            conn.execute("DELETE FROM files WHERE id = ?1", [id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })?;
+    let dir = state
+        .data_dir
+        .join("projects")
+        .join(format!("{project}-files"));
+    for id in &ids {
+        if valid_file_id(id) {
+            let _ = std::fs::remove_file(dir.join(id));
+        }
+    }
+    logs::emit(
+        &state,
+        "warn",
+        "files",
+        Some(&project),
+        format!("孤儿附件清理：删除 {} 个文件", ids.len()),
+        serde_json::json!({ "ids": ids, "freedBytes": freed }),
+    );
+    Ok(Json(serde_json::json!({
+        "deleted": ids.len(),
+        "freedBytes": freed,
+        "ids": ids,
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,7 +2464,12 @@ async fn app_static(
     headers: HeaderMap,
     Path((app, rest)): Path<(String, String)>,
 ) -> Response {
-    let _ = state;
+    if state.auth.single_domain {
+        return match serve_app_file(&state, &app, &format!("/{rest}")) {
+            Ok(resp) => resp,
+            Err(e) => e.into_response(),
+        };
+    }
     redirect_to_app_origin(&app, &rest, &headers)
 }
 
@@ -1550,15 +2478,17 @@ async fn app_root(
     headers: HeaderMap,
     Path(app): Path<String>,
 ) -> Response {
-    let _ = state;
+    if state.auth.single_domain {
+        return match serve_app_file(&state, &app, "/") {
+            Ok(resp) => resp,
+            Err(e) => e.into_response(),
+        };
+    }
     redirect_to_app_origin(&app, "", &headers)
 }
 
 /// Legacy preview mount: bounce to the draft's own origin.
-async fn preview_redirect(
-    headers: HeaderMap,
-    Path(draft_id): Path<String>,
-) -> Response {
+async fn preview_redirect(headers: HeaderMap, Path(draft_id): Path<String>) -> Response {
     redirect_to_app_origin(&draft_id, "", &headers)
 }
 
@@ -1591,10 +2521,29 @@ fn serve_app_file(
     if !valid_project_id(app) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid app id"));
     }
-    let rel = rest.trim_start_matches('/');
+    // Normalize before any check: `./functions/x`, `functions//x`
+    // and (on Windows) `functions\x` must not slip past the
+    // manifest/functions guard below. Dot segments are dropped
+    // here and the canonicalize+prefix check further down is the
+    // hard boundary.
+    if rest.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(err(StatusCode::NOT_FOUND, "not found"));
+    }
+    let rel_owned = rest
+        .trim_start_matches('/')
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    let rel = rel_owned.as_str();
     // Never serve the manifest or backend function sources, even
     // for static apps whose web root is the app directory.
-    if rel == "manifest.json" || rel == "functions" || rel.starts_with("functions/") {
+    // Case-insensitive: Windows/macOS filesystems fold case.
+    let rel_lower = rel.to_ascii_lowercase();
+    if rel_lower == "manifest.json"
+        || rel_lower == "functions"
+        || rel_lower.starts_with("functions/")
+    {
         return Err(err(StatusCode::NOT_FOUND, "not found"));
     }
     let dist = app_web_root(state, app)
@@ -1626,8 +2575,12 @@ fn serve_app_file(
             let token = app_token(&state.auth.master_token, &m);
             let perms: Vec<String> = m.permissions.clone();
             let inject = format!(
-                "<script>window.__JM_APP__={{appId:{:?},project:{:?},token:{:?},permissions:{:?}}};</script>",
-                m.id, m.id, token, perms
+                "<script>window.__JM_APP__={{appId:{:?},project:{:?},token:{:?},permissions:{:?},requireAuth:{}}};</script>",
+                m.id,
+                m.id,
+                token,
+                perms,
+                auth::require_auth(state, &m.id)
             );
             let html = String::from_utf8_lossy(&bytes).into_owned();
             let html = match html.rfind("</head>") {
@@ -1670,6 +2623,9 @@ struct Config {
     pub(crate) apps_dir: PathBuf,
     allowed_hosts: Vec<String>,
     auth_enabled: bool,
+    single_domain: bool,
+    public_url: Option<String>,
+    cors_origins: Vec<String>,
 }
 
 fn config() -> Config {
@@ -1686,6 +2642,21 @@ fn config() -> Config {
             })
             .unwrap_or_default(),
         auth_enabled: true,
+        single_domain: std::env::var("JM_SINGLE_DOMAIN")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false),
+        public_url: std::env::var("JM_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| v.starts_with("http://") || v.starts_with("https://")),
+        cors_origins: std::env::var("JM_CORS_ORIGINS")
+            .map(|v| {
+                v.split(',')
+                    .map(|o| o.trim().trim_end_matches('/').to_string())
+                    .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1706,10 +2677,23 @@ fn config() -> Config {
                     .collect();
             }
             "--no-auth" => cfg.auth_enabled = false,
+            "--cors-origins" => {
+                let v = args.next().expect("--cors-origins needs a value");
+                cfg.cors_origins = v
+                    .split(',')
+                    .map(|o| o.trim().trim_end_matches('/').to_string())
+                    .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
+                    .collect();
+            }
+            "--single-domain" => cfg.single_domain = true,
+            "--public-url" => {
+                let v = args.next().expect("--public-url needs a value");
+                cfg.public_url = Some(v.trim().trim_end_matches('/').to_string());
+            }
             "--help" | "-h" => {
                 println!(
                     "jm-daemon [--addr host:port] [--data-dir path] [--apps-dir path] \
-                     [--allowed-hosts a,b] [--no-auth]"
+                     [--allowed-hosts a,b] [--cors-origins a,b] [--no-auth]"
                 );
                 std::process::exit(0);
             }
@@ -1722,8 +2706,20 @@ fn config() -> Config {
     cfg
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Handlers do synchronous SQLite/QuickJS work; the default
+    // worker count (= cores) lets a few slow queries stall every
+    // other request. 16 workers keep light requests flowing
+    // while heavy ones block their own thread (slice 26).
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(16)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(run());
+}
+
+async fn run() {
     let cfg = config();
     let master_token = load_master_token(&cfg.data_dir);
     // AI config discoverability: drop an example next to where the
@@ -1757,22 +2753,46 @@ async fn main() {
         data_dir: cfg.data_dir.clone(),
         apps_dir: cfg.apps_dir.clone(),
         dbs: Arc::new(Mutex::new(HashMap::new())),
+        db_gate: Arc::new(std::sync::RwLock::new(())),
         auth: Arc::new(AuthConfig {
             enabled: cfg.auth_enabled,
             master_token,
             allowed_hosts: cfg.allowed_hosts.clone(),
+            single_domain: cfg.single_domain,
+            public_url: cfg.public_url.clone(),
+            cors_origins: cfg.cors_origins.clone(),
+            rate_limits: security::RateLimits::from_env(),
         }),
         registry: Arc::new(Mutex::new(None)),
         fn_cache: Arc::new(Mutex::new(HashMap::new())),
         system_db: Arc::new(Mutex::new(tasks::init_system_db(&cfg.data_dir))),
         running_jobs: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        logs: logs::init(&cfg.data_dir),
+        realtime: realtime::RealtimeHub::new(),
+        rate_limiter: Arc::new(security::RateLimiter::new()),
     };
+    logs::emit(
+        &state,
+        "info",
+        "system",
+        None,
+        format!(
+            "jm-daemon {} starting on {}",
+            env!("CARGO_PKG_VERSION"),
+            cfg.addr
+        ),
+        serde_json::json!({ "auth_enabled": cfg.auth_enabled, "single_domain": cfg.single_domain }),
+    );
     // Task engine: recover from downtime/crash (missed runs are
     // skipped, never replayed), sync manifest schedules, then run
     // the 1s scheduler loop alongside the HTTP server.
     tasks::recover(&state);
     tasks::sync_manifest_jobs(&state);
     tokio::spawn(tasks::scheduler_loop(state.clone()));
+    tokio::spawn(backup::scheduler_loop(state.clone()));
+    tokio::spawn(webdav::scheduler_loop(state.clone()));
+    // Webhook deliveries interrupted by a restart resume retrying.
+    messaging::resume_pending(&state);
     let data = Router::new()
         .route("/api/projects/{project}/kv", get(kv_list))
         .route(
@@ -1787,15 +2807,48 @@ async fn main() {
             "/api/projects/{project}/collections/{collection}/{id}",
             get(doc_get).put(doc_put).delete(doc_delete),
         )
-        .route("/api/projects/{project}/files", post(file_upload))
-        .route("/api/projects/{project}/files/{id}", get(file_get))
+        // Field query + FTS search (query.rs). The static
+        // segments shadow {id}: document ids "query"/"search"
+        // are reserved on the data API (405 for GET/PUT/DELETE,
+        // rejected in doc_create).
+        .route(
+            "/api/projects/{project}/collections/{collection}/query",
+            post(query::docs_query),
+        )
+        .route(
+            "/api/projects/{project}/collections/{collection}/search",
+            post(query::docs_search),
+        )
+        .route(
+            "/api/projects/{project}/files",
+            post(file_upload).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/projects/{project}/files/{id}",
+            get(file_get).delete(file_delete),
+        )
+        .route(
+            "/api/projects/{project}/files/orphan-scan",
+            post(file_orphan_scan),
+        )
+        .route(
+            "/api/projects/{project}/files/orphan-cleanup",
+            post(file_orphan_cleanup),
+        )
         .route(
             "/api/projects/{project}/jobs",
             get(tasks::jobs_list).post(tasks::jobs_create),
         )
         .route(
+            "/api/projects/{project}/jobs/preview",
+            post(tasks::jobs_preview),
+        )
+        .route(
             "/api/projects/{project}/jobs/{id}",
-            get(tasks::jobs_get).delete(tasks::jobs_delete),
+            get(tasks::jobs_get)
+                .put(tasks::jobs_update)
+                .patch(tasks::jobs_update)
+                .delete(tasks::jobs_delete),
         )
         .route(
             "/api/projects/{project}/jobs/{id}/run",
@@ -1805,10 +2858,92 @@ async fn main() {
             "/api/projects/{project}/jobs/{id}/runs",
             get(tasks::jobs_runs),
         )
+        .route(
+            "/api/projects/{project}/backups",
+            get(backup::list).post(backup::create),
+        )
+        .route(
+            "/api/projects/{project}/backups/import",
+            post(backup::import).layer(axum::extract::DefaultBodyLimit::max(
+                backup::MAX_PACKAGE_BYTES,
+            )),
+        )
+        .route(
+            "/api/projects/{project}/backups/schedule",
+            get(backup::schedule_get).put(backup::schedule_put),
+        )
+        .route(
+            "/api/projects/{project}/backups/{id}",
+            axum::routing::delete(backup::delete_one),
+        )
+        .route(
+            "/api/projects/{project}/backups/{id}/restore",
+            post(backup::restore),
+        )
+        .route(
+            "/api/projects/{project}/backups/{id}/download",
+            get(backup::download),
+        )
+        .route(
+            "/api/projects/{project}/backups/webdav",
+            get(webdav::status).put(webdav::save),
+        )
+        .route(
+            "/api/projects/{project}/backups/webdav/test",
+            post(webdav::test),
+        )
+        .route(
+            "/api/projects/{project}/backups/webdav/sync",
+            post(webdav::sync),
+        )
+        .route(
+            "/api/projects/{project}/backups/webdav/remote",
+            get(webdav::remote_list),
+        )
+        .route(
+            "/api/projects/{project}/backups/webdav/pull",
+            post(webdav::pull),
+        )
+        .route(
+            "/api/projects/{project}/webhooks",
+            get(messaging::list).post(messaging::create),
+        )
+        .route(
+            "/api/projects/{project}/webhooks/deliveries",
+            get(messaging::deliveries),
+        )
+        .route(
+            "/api/projects/{project}/webhooks/trigger",
+            post(messaging::trigger),
+        )
+        .route(
+            "/api/projects/{project}/webhooks/{id}",
+            axum::routing::delete(messaging::delete_one),
+        )
+        .route(
+            "/api/projects/{project}/webhooks/{id}/test",
+            post(messaging::test_one),
+        )
+        .route(
+            "/api/projects/{project}/mail/send",
+            post(messaging::mail_send),
+        )
+        .route(
+            "/api/projects/{project}/mail/status",
+            get(messaging::mail_status),
+        )
+        .route(
+            "/api/projects/{project}/mail/logs",
+            get(messaging::mail_logs),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             data_auth,
         ));
+    // Realtime SSE does its own auth (permission-filtered events,
+    // ?token= for EventSource), so it is not behind data_auth.
+    let realtime_routes =
+        Router::new().route("/api/projects/{project}/realtime", get(realtime::subscribe));
     let functions = Router::new()
         .route(
             "/api/projects/{project}/fn/{*path}",
@@ -1821,6 +2956,7 @@ async fn main() {
     let ai = Router::new()
         .route("/api/ai/status", get(ai_status))
         .route("/api/ai/chat", post(ai_chat))
+        .route("/api/ai/chat/stream", post(ai::ai_chat_stream))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), ai_auth));
     let appgen_routes = Router::new()
         .route("/api/apps/generate", post(appgen::generate))
@@ -1831,14 +2967,45 @@ async fn main() {
         )
         .route("/api/apps/{app_id}/rollback", post(appgen::rollback))
         .route("/api/apps/import", post(install::import_app))
+        .route("/api/store/catalog", get(store::catalog))
+        .route("/api/store/install", post(store::install))
         .route("/api/apps/{app_id}/approve", post(install::approve_app))
-        .route(
-            "/api/apps/{app_id}/uninstall",
-            post(install::uninstall_app),
-        )
+        .route("/api/apps/{app_id}/uninstall", post(install::uninstall_app))
         .route("/api/ai/config", get(ai_config_get).post(ai_config_post))
         .route("/api/playground/token", post(playground_token))
         .route("/api/jobs", get(tasks::jobs_all))
+        .route("/api/logs", get(logs::query_logs))
+        .route(
+            "/api/backups/{project}",
+            get(backup::list).post(backup::create),
+        )
+        .route(
+            "/api/backups/{project}/import",
+            post(backup::import).layer(axum::extract::DefaultBodyLimit::max(
+                backup::MAX_PACKAGE_BYTES,
+            )),
+        )
+        .route(
+            "/api/backups/{project}/schedule",
+            get(backup::schedule_get).put(backup::schedule_put),
+        )
+        .route(
+            "/api/backups/{project}/{id}",
+            axum::routing::delete(backup::delete_one),
+        )
+        .route("/api/backups/{project}/{id}/restore", post(backup::restore))
+        .route(
+            "/api/backups/{project}/{id}/download",
+            get(backup::download),
+        )
+        .route(
+            "/api/projects/{project}/api-keys",
+            get(apikeys::list_keys).post(apikeys::create_key),
+        )
+        .route(
+            "/api/projects/{project}/api-keys/{id}",
+            axum::routing::delete(apikeys::revoke_key),
+        )
         .route("/api/mcp/call", post(mcp::mcp_call))
         .route("/api/mcp/status", get(mcp::mcp_status))
         .route("/api/mcp/config", post(mcp::mcp_config))
@@ -1846,17 +3013,250 @@ async fn main() {
             "/api/mcp/pending/{id}/{decision}",
             post(mcp::mcp_pending_decision),
         )
+        .route("/api/forks", get(forks::list).post(forks::create))
+        .route("/api/forks/agent-write", post(forks::agent_write))
+        .route("/api/forks/{id}", get(forks::detail))
+        .route("/api/forks/{id}/write", post(forks::write))
+        .route("/api/forks/{id}/merge", post(forks::merge))
+        .route("/api/forks/{id}/reject", post(forks::reject))
+        .route("/api/forks/{id}/undo", post(forks::undo))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             appgen::master_auth,
         ));
+    let auth_api = Router::new()
+        .route(
+            "/api/projects/{project}/auth/config",
+            get(auth::auth_config),
+        )
+        .route(
+            "/api/projects/{project}/auth/register",
+            post(auth::register),
+        )
+        .route("/api/projects/{project}/auth/login", post(auth::login))
+        .route("/api/projects/{project}/auth/logout", post(auth::logout))
+        .route("/api/projects/{project}/auth/me", get(auth::me))
+        .route(
+            "/api/projects/{project}/auth/password",
+            post(auth::change_password),
+        )
+        .route(
+            "/api/projects/{project}/auth/verify",
+            post(auth::verify_email),
+        )
+        .route(
+            "/api/projects/{project}/auth/resend-verification",
+            post(auth::resend_verification),
+        )
+        .route(
+            "/api/projects/{project}/auth/password-reset/request",
+            post(auth::password_reset_request),
+        )
+        .route(
+            "/api/projects/{project}/auth/password-reset/confirm",
+            post(auth::password_reset_confirm),
+        )
+        .route(
+            "/api/projects/{project}/auth/oauth/{provider}/start",
+            get(oauth::start),
+        )
+        .route(
+            "/api/projects/{project}/auth/oauth/{provider}/callback",
+            get(oauth::callback),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_api_guard,
+        ));
+    let console_api = Router::new()
+        .route("/api/console/session", get(console::session))
+        .route("/api/console/overview", get(console::overview))
+        .route("/api/console/projects", get(console::projects))
+        .route(
+            "/api/console/projects/{project}/kv",
+            get(console::kv_entries),
+        )
+        .route(
+            "/api/console/projects/{project}/kv/{key}",
+            axum::routing::put(console::kv_put).delete(console::kv_delete),
+        )
+        .route(
+            "/api/console/projects/{project}/collections",
+            get(console::collections),
+        )
+        .route(
+            "/api/console/projects/{project}/collections/{collection}",
+            get(console::documents),
+        )
+        .route(
+            "/api/console/projects/{project}/collections/{collection}/{id}",
+            axum::routing::put(console::document_put).delete(console::document_delete),
+        )
+        .route("/api/console/projects/{project}/files", get(console::files))
+        .route(
+            "/api/console/projects/{project}/files/{id}/download",
+            get(console::file_download),
+        )
+        .route(
+            "/api/console/projects/{project}/files/{id}",
+            axum::routing::delete(console::file_delete),
+        )
+        .route("/api/console/apps", get(console::apps))
+        .route(
+            "/api/console/apps/{app_id}/approve",
+            post(console::app_approve),
+        )
+        .route(
+            "/api/console/apps/{app_id}/uninstall",
+            post(console::app_uninstall),
+        )
+        .route("/api/console/forks", get(forks::list))
+        .route("/api/console/forks/{id}", get(forks::detail))
+        .route("/api/console/forks/{id}/merge", post(forks::merge))
+        .route("/api/console/forks/{id}/reject", post(forks::reject))
+        .route("/api/console/forks/{id}/undo", post(forks::undo))
+        .route("/api/console/jobs", get(console::jobs))
+        .route("/api/console/jobs/preview", post(tasks::jobs_preview))
+        .route("/api/console/jobs/{project}", post(console::job_create))
+        .route(
+            "/api/console/jobs/{project}/{id}",
+            axum::routing::put(console::job_update).delete(console::job_delete),
+        )
+        .route("/api/console/logs", get(logs::query_logs))
+        .route(
+            "/api/console/backups/{project}",
+            get(backup::list).post(backup::create),
+        )
+        .route(
+            "/api/console/backups/{project}/import",
+            post(backup::import).layer(axum::extract::DefaultBodyLimit::max(
+                backup::MAX_PACKAGE_BYTES,
+            )),
+        )
+        .route(
+            "/api/console/backups/{project}/schedule",
+            get(backup::schedule_get).put(backup::schedule_put),
+        )
+        .route(
+            "/api/console/backups/{project}/{id}",
+            axum::routing::delete(backup::delete_one),
+        )
+        .route(
+            "/api/console/backups/{project}/{id}/restore",
+            post(backup::restore),
+        )
+        .route(
+            "/api/console/backups/{project}/{id}/download",
+            get(backup::download),
+        )
+        .route(
+            "/api/console/jobs/{project}/{id}/run",
+            post(console::job_run),
+        )
+        .route(
+            "/api/console/jobs/{project}/{id}/runs",
+            get(console::job_runs),
+        )
+        .route("/api/console/mcp/status", get(console::mcp_status))
+        .route("/api/console/mcp/config", post(console::mcp_config))
+        .route(
+            "/api/console/mcp/pending/{id}/{decision}",
+            post(console::mcp_decision),
+        )
+        .route(
+            "/api/console/ai/config",
+            get(console::ai_config).post(console::ai_config_save),
+        )
+        .route("/api/console/ai/test", post(console::ai_test))
+        .route("/api/console/ai/usage", get(ai::usage_summary))
+        .route(
+            "/api/console/projects/{project}/users",
+            get(auth::console_users).post(auth::console_create_user),
+        )
+        .route(
+            "/api/console/projects/{project}/users/{id}",
+            axum::routing::patch(auth::console_update_user),
+        )
+        .route(
+            "/api/console/projects/{project}/users/{id}/password",
+            post(auth::console_reset_password),
+        )
+        .route(
+            "/api/console/projects/{project}/auth-settings",
+            axum::routing::put(auth::console_auth_settings),
+        )
+        .route(
+            "/api/console/projects/{project}/invites",
+            get(auth::console_invites).post(auth::console_create_invite),
+        )
+        .route(
+            "/api/console/projects/{project}/invites/{id}",
+            axum::routing::delete(auth::console_revoke_invite),
+        )
+        .route(
+            "/api/console/projects/{project}/oauth-providers",
+            get(oauth::console_list),
+        )
+        .route(
+            "/api/console/projects/{project}/oauth-providers/{provider}",
+            axum::routing::put(oauth::console_save).delete(oauth::console_delete),
+        )
+        .route(
+            "/api/console/projects/{project}/api-keys",
+            get(apikeys::list_keys).post(apikeys::create_key),
+        )
+        .route(
+            "/api/console/projects/{project}/api-keys/{id}",
+            axum::routing::delete(apikeys::revoke_key),
+        )
+        .route(
+            "/api/console/projects/{project}/webhooks",
+            get(messaging::console_list).post(messaging::console_create),
+        )
+        .route(
+            "/api/console/projects/{project}/webhooks/deliveries",
+            get(messaging::console_deliveries),
+        )
+        .route(
+            "/api/console/projects/{project}/webhooks/trigger",
+            post(messaging::console_trigger),
+        )
+        .route(
+            "/api/console/projects/{project}/webhooks/{id}",
+            axum::routing::delete(messaging::console_delete),
+        )
+        .route(
+            "/api/console/projects/{project}/webhooks/{id}/test",
+            post(messaging::console_test),
+        )
+        .route(
+            "/api/console/mail/config",
+            get(messaging::console_smtp_config_get).post(messaging::console_smtp_config_save),
+        )
+        .route("/api/console/mail/test", post(messaging::console_mail_test))
+        .route(
+            "/api/console/projects/{project}/mail/logs",
+            get(messaging::console_mail_logs),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            console::console_auth,
+        ));
     let app = Router::new()
         .route("/health", get(health))
+        .route("/console", get(console::console_page))
+        .route("/console/login", post(console::login))
+        .route("/auth/verify", get(auth::verify_page))
+        .route("/auth/reset", get(auth::reset_page))
+        .route("/console/logout", post(console::logout))
+        .merge(console_api)
         .route("/api/apps", get(app_registry))
         .merge(appgen_routes)
         .route("/apps-preview/{draft_id}", get(preview_redirect))
         .route("/apps-preview/{draft_id}/", get(preview_redirect))
         .merge(data)
+        .merge(realtime_routes)
+        .merge(auth_api)
         .merge(functions)
         .merge(ai)
         .route("/apps/{app}", get(app_root))
@@ -1870,12 +3270,25 @@ async fn main() {
             state.clone(),
             host_guard,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            security::security_layer,
+        ))
+        // Global request-body cap (route layers raise it where a
+        // bigger payload is legitimate: file upload 32 MiB,
+        // backup import 512 MiB). Everything else — JSON APIs,
+        // auth, console, MCP — is capped at 4 MiB.
+        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            logs::request_log,
+        ))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(&cfg.addr)
         .await
         .unwrap_or_else(|e| panic!("bind {}: {e}", cfg.addr));
     println!(
-        "jm-daemon {} listening on http://{} (data dir: {}, apps dir: {}, auth: {}, ai: {})",
+        "jm-daemon {} listening on http://{} (data dir: {}, apps dir: {}, auth: {}, ai: {}, console: /console, app origins: {})",
         env!("CARGO_PKG_VERSION"),
         cfg.addr,
         cfg.data_dir.display(),
@@ -1885,14 +3298,22 @@ async fn main() {
         } else {
             "OFF (--no-auth)"
         },
-        ai_state
+        ai_state,
+        if cfg.single_domain {
+            "single-domain /apps/<id>/"
+        } else {
+            "per-app subdomain"
+        }
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .expect("serve");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .expect("serve");
 }
 
 #[cfg(test)]
@@ -1925,6 +3346,10 @@ mod tests {
             schedules: Vec::new(),
             static_app: false,
             source: String::new(),
+            origin: String::new(),
+            require_auth: false,
+            ai_profiles: Vec::new(),
+            public_functions: Vec::new(),
         }
     }
 

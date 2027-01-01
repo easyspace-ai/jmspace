@@ -12,17 +12,17 @@
     color: #202124; height: 100vh; display: flex; overflow: hidden;
   }
   aside {
-    width: 300px; flex: none; display: flex; flex-direction: column;
+    width: 312px; flex: none; display: flex; flex-direction: column;
     background: rgba(255,255,255,.72); border-right: 1px solid #dde3ec;
   }
-  .side-head { padding: 20px 18px 12px; }
+  .side-head { padding: 18px 18px 10px; }
   .side-head h1 { font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
   .side-head h1 .icon {
     width: 34px; height: 34px; border-radius: 9px; background: #f9ab00; color: #fff;
     display: flex; align-items: center; justify-content: center; font-size: 17px;
   }
   .side-head p { color: #5f6368; font-size: 12px; margin-top: 6px; }
-  .tools { display: flex; gap: 8px; padding: 4px 18px 14px; }
+  .tools { display: flex; gap: 8px; padding: 4px 18px 10px; }
   .tools input {
     flex: 1; min-width: 0; border: 1px solid #d5dbe6; border-radius: 9px;
     padding: 8px 11px; font-size: 13px; background: #fff; outline: none;
@@ -37,10 +37,36 @@
   button.primary:hover { background: #e09c00; }
   button.danger:hover { background: #fce8e6; color: #a50e0e; }
   button.active { background: #202124; color: #fff; }
-  #list { flex: 1; overflow-y: auto; padding: 2px 10px 14px; }
-  .note {
-    padding: 11px 12px; border-radius: 11px; cursor: pointer; margin-bottom: 4px;
+  button.small { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
+  .nav { padding: 0 12px 4px; }
+  .nav-row {
+    display: flex; align-items: center; gap: 7px; padding: 6px 9px;
+    border-radius: 8px; cursor: pointer; font-size: 13px; color: #3c4043;
   }
+  .nav-row:hover { background: #eef1f6; }
+  .nav-row.active { background: #fef3d8; color: #202124; font-weight: 600; }
+  .nav-row .cnt { margin-left: auto; font-size: 11px; color: #9aa0a6; }
+  .nav-row .ops { display: none; gap: 2px; }
+  .nav-row:hover .ops { display: flex; }
+  .nav-row .ops button { padding: 1px 6px; font-size: 11px; background: transparent; }
+  .nav-row .ops button:hover { background: #dde3ec; }
+  .nav-head {
+    display: flex; align-items: center; padding: 10px 9px 4px;
+    font-size: 11px; font-weight: 700; color: #80868b; letter-spacing: .06em;
+  }
+  .nav-head button { margin-left: auto; padding: 1px 7px; font-size: 12px; background: transparent; }
+  .nav-head button:hover { background: #e2e8f2; }
+  #tag-cloud { display: flex; flex-wrap: wrap; gap: 5px; padding: 2px 9px 6px; }
+  .tag-chip {
+    border-radius: 999px; background: #eef1f6; color: #3c4043; cursor: pointer;
+    padding: 3px 10px; line-height: 1.5; border: 1px solid transparent;
+  }
+  .tag-chip:hover { background: #e2e8f2; }
+  .tag-chip.active { background: #f9ab00; color: #fff; font-weight: 600; }
+  .tag-chip .cnt { opacity: .65; font-size: 11px; }
+  .tag-none { font-size: 12px; color: #bdc1c6; padding: 2px 9px 6px; }
+  #list { flex: 1; overflow-y: auto; padding: 6px 10px 14px; border-top: 1px solid #e8edf4; }
+  .note { padding: 11px 12px; border-radius: 11px; cursor: pointer; margin-bottom: 4px; }
   .note:hover { background: #eef1f6; }
   .note.selected { background: #fef3d8; }
   .note .t { font-size: 14px; font-weight: 600; display: flex; gap: 6px; align-items: baseline; }
@@ -50,22 +76,43 @@
     font-size: 12px; color: #5f6368; margin-top: 3px; line-height: 1.5;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
-  .note .d { font-size: 11px; color: #9aa0a6; margin-top: 4px; }
+  .note .d { font-size: 11px; color: #9aa0a6; margin-top: 4px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .note .mini-tag { background: #fef3d8; color: #b06000; border-radius: 5px; padding: 0 5px; }
   .empty { color: #80868b; font-size: 13px; text-align: center; padding: 36px 16px; line-height: 1.7; }
   main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 22px 30px 18px; }
   .editor-card {
     flex: 1; display: flex; flex-direction: column; min-height: 0;
     background: #fff; border-radius: 16px; box-shadow: 0 1px 3px rgba(60,64,67,.15);
-    padding: 22px 28px 16px;
+    padding: 20px 28px 16px; position: relative;
   }
-  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .editor-card.dragover { outline: 2px dashed #f9ab00; outline-offset: -8px; }
+  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
   .bar .spacer { flex: 1; }
   #save-state { font-size: 12px; color: #80868b; }
   #title {
     border: none; outline: none; font-size: 26px; font-weight: 700; width: 100%;
-    padding: 6px 0 10px; color: #202124; background: transparent;
+    padding: 6px 0 8px; color: #202124; background: transparent;
   }
   #title::placeholder { color: #bdc1c6; }
+  .meta {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 0; border-top: 1px solid #f0f2f6; border-bottom: 1px solid #f0f2f6;
+    margin-bottom: 10px; font-size: 12px; color: #5f6368;
+  }
+  .meta select {
+    border: 1px solid #d5dbe6; border-radius: 7px; padding: 4px 7px;
+    font-size: 12px; background: #fff; outline: none; max-width: 170px;
+  }
+  .meta .chip {
+    display: inline-flex; align-items: center; gap: 4px; background: #fef3d8;
+    color: #b06000; border-radius: 999px; padding: 2px 5px 2px 10px; font-size: 12px;
+  }
+  .meta .chip button { padding: 0 5px; background: transparent; font-size: 12px; color: #b06000; }
+  .meta .chip.file { background: #e8f0fe; color: #174ea6; }
+  .meta .chip.file button { color: #174ea6; }
+  #tag-input {
+    border: none; outline: none; font-size: 12px; width: 110px; background: transparent;
+  }
   #body {
     flex: 1; border: none; outline: none; resize: none; width: 100%;
     font: 15px/1.75 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -75,18 +122,33 @@
   #preview h1 { font-size: 24px; margin: 14px 0 8px; }
   #preview h2 { font-size: 20px; margin: 14px 0 8px; }
   #preview h3 { font-size: 17px; margin: 12px 0 6px; }
+  #preview h4, #preview h5, #preview h6 { font-size: 15px; margin: 10px 0 5px; }
   #preview p { margin: 8px 0; }
   #preview ul, #preview ol { margin: 8px 0 8px 24px; }
+  #preview li.task { list-style: none; margin-left: -22px; }
+  #preview li.task input { margin-right: 7px; accent-color: #f9ab00; }
+  #preview li.task.done { color: #9aa0a6; text-decoration: line-through; }
   #preview blockquote { border-left: 3px solid #f9ab00; padding-left: 14px; color: #5f6368; margin: 10px 0; }
   #preview code { background: #f1f3f4; border-radius: 5px; padding: 1px 6px; font-size: 13px; }
   #preview pre { background: #202124; color: #e8eaed; border-radius: 11px; padding: 14px 16px; overflow-x: auto; margin: 10px 0; }
   #preview pre code { background: none; padding: 0; color: inherit; }
+  #preview .tok-kw { color: #f9ab00; }
+  #preview .tok-str { color: #a8dab5; }
+  #preview .tok-com { color: #80868b; font-style: italic; }
+  #preview .tok-num { color: #8ab4f8; }
   #preview hr { border: none; border-top: 1px solid #e0e4ec; margin: 16px 0; }
   #preview a { color: #1a73e8; }
-  #banner {
-    display: none; background: #fce8e6; color: #a50e0e; border-radius: 11px;
-    padding: 11px 16px; font-size: 13px; margin-bottom: 14px; line-height: 1.6;
+  #preview img { max-width: 100%; border-radius: 10px; margin: 8px 0; }
+  #preview table { border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+  #preview th, #preview td { border: 1px solid #dde3ec; padding: 7px 12px; text-align: left; }
+  #preview th { background: #f8fafd; font-weight: 600; }
+  #preview tr:nth-child(even) td { background: #fbfcfe; }
+  #banner, #trash-banner {
+    display: none; border-radius: 11px; padding: 11px 16px;
+    font-size: 13px; margin-bottom: 14px; line-height: 1.6;
   }
+  #banner { background: #fce8e6; color: #a50e0e; }
+  #trash-banner { background: #fef7e0; color: #7a5c00; align-items: center; gap: 10px; }
   .placeholder { flex: 1; display: flex; align-items: center; justify-content: center; color: #80868b; font-size: 14px; }
 </style>
 </head>
@@ -97,45 +159,86 @@
     <p id="count">数据存 jmspace 底座 · 项目 notes</p>
   </div>
   <div class="tools">
-    <input id="search" type="search" placeholder="搜索笔记…">
+    <input id="search" type="search" placeholder="全文搜索…">
     <button id="new-note" class="primary">＋ 新建</button>
+  </div>
+  <div class="nav" id="nav">
+    <div class="nav-row" id="nav-all">🗂 全部笔记<span class="cnt" id="cnt-all"></span></div>
+    <div class="nav-row" id="nav-unfiled">📥 未分类<span class="cnt" id="cnt-unfiled"></span></div>
+    <div class="nav-head">文件夹<button id="new-folder" title="新建文件夹">＋</button></div>
+    <div id="folder-list"></div>
+    <div class="nav-head">标签</div>
+    <div id="tag-cloud"></div>
+    <div class="nav-row" id="nav-trash">🗑 回收站<span class="cnt" id="cnt-trash"></span></div>
   </div>
   <div id="list"></div>
 </aside>
 <main>
   <div id="banner"></div>
+  <div id="trash-banner">
+    <span>这篇笔记在回收站里，恢复后才能编辑。</span>
+    <button id="restore-btn" class="small">恢复</button>
+    <button id="purge-btn" class="small danger">彻底删除</button>
+    <button id="empty-trash-btn" class="small danger">清空回收站</button>
+  </div>
   <div class="editor-card" id="editor" style="display:none">
     <div class="bar">
       <button id="mode-edit" class="active">编辑</button>
       <button id="mode-preview">预览</button>
       <span class="spacer"></span>
       <span id="save-state"></span>
+      <button id="export-btn">导出 .md</button>
       <button id="pin-btn">置顶</button>
       <button id="delete-btn" class="danger">删除</button>
     </div>
     <input id="title" placeholder="无标题">
-    <textarea id="body" placeholder="开始写…支持 Markdown：# 标题、**粗体**、- 列表、> 引用、`代码`"></textarea>
+    <div class="meta">
+      <span>📁</span>
+      <select id="folder-select" title="移动到文件夹"></select>
+      <span id="tag-chips"></span>
+      <input id="tag-input" placeholder="＋ 标签，回车添加">
+      <span id="file-chips"></span>
+      <button id="attach-btn" class="small">🖼 插入图片</button>
+      <input id="file-input" type="file" accept="image/*" multiple style="display:none">
+    </div>
+    <textarea id="body" placeholder="开始写…支持 Markdown：# 标题、**粗体**、- [ ] 任务、| 表格 |、```代码```；粘贴或拖拽图片直接插入"></textarea>
     <div id="preview"></div>
   </div>
   <div class="placeholder" id="placeholder">选择一篇笔记，或点「＋ 新建」开始写</div>
 </main>
 <script>
-  // Data goes through the daemon collections API with the capability
-  // token the daemon injected into this page (window.__JM_APP__).
+  // Data goes through the daemon collections/files APIs with the
+  // capability token injected as window.__JM_APP__.
+  // Note doc: {id,title,body,pinned,tags[],folder,attachments[]
+  //   [{id,name}],deleted_at,created_at,updated_at}
+  // Folder doc (collection "folders"): {id,name,created_at}
+  // Images live in the files API; the body references them as
+  // ![name](jm-file:<id>) so no rotating token is baked into text.
   var app = window.__JM_APP__ || {};
   var project = app.project || 'notes';
-  var API = location.origin + '/api/projects/' + encodeURIComponent(project) + '/collections/notes';
+  var BASE = location.origin + '/api/projects/' + encodeURIComponent(project);
   function api(path, opts) {
     opts = opts || {};
     opts.headers = Object.assign({ 'content-type': 'application/json' },
       app.token ? { authorization: 'Bearer ' + app.token } : {});
-    return fetch(API + path, opts).then(function (res) {
+    return fetch(BASE + path, opts).then(function (res) {
       if (!res.ok) return res.text().then(function (t) { throw new Error('底座 ' + res.status + '：' + t); });
       return res.status === 204 ? null : res.json();
     });
   }
+  var notesApi = function (p, o) { return api('/collections/notes' + p, o); };
+  var foldersApi = function (p, o) { return api('/collections/folders' + p, o); };
+  function fileUrl(id) {
+    return BASE + '/files/' + encodeURIComponent(id) +
+      (app.token ? '?token=' + encodeURIComponent(app.token) : '');
+  }
 
-  var notes = [], currentId = null, saveTimer = null, dirty = false;
+  var notes = [], folders = [], currentId = null;
+  var view = 'all';            // 'all' | 'trash'
+  var folderFilter = null;     // null=all, ''=unfiled, else folder id
+  var tagFilter = {};          // tag -> true (AND)
+  var searchIds = null;        // null=no search, else ordered ids from FTS
+  var saveTimer = null, dirty = false, searchTimer = null;
   var $ = function (id) { return document.getElementById(id); };
 
   function esc(s) {
@@ -144,6 +247,7 @@
     });
   }
   function fmtTime(ts) {
+    if (!ts) return '';
     var d = new Date(ts), now = new Date();
     var pad = function (n) { return (n < 10 ? '0' : '') + n; };
     var hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
@@ -156,38 +260,143 @@
     b.textContent = '⚠ ' + (e && e.message ? e.message : e) + '（请确认 jm-daemon 正在运行，且本页由底座托管打开）';
   }
   function clearError() { $('banner').style.display = 'none'; }
+  function normalize(n) {
+    n.tags = Array.isArray(n.tags) ? n.tags : [];
+    n.folder = n.folder || '';
+    n.attachments = Array.isArray(n.attachments) ? n.attachments : [];
+    n.deleted_at = n.deleted_at || 0;
+    return n;
+  }
+  function live() { return notes.filter(function (n) { return !n.deleted_at; }); }
+  function trashed() { return notes.filter(function (n) { return n.deleted_at; }); }
+  function folderName(id) {
+    var f = folders.find(function (x) { return x.id === id; });
+    return f ? f.name : '';
+  }
 
-  function sorted() {
-    return notes.slice().sort(function (a, b) {
-      if (!!b.pinned !== !!a.pinned) return b.pinned ? 1 : -1;
-      return (b.updated_at || 0) - (a.updated_at || 0);
+  function visibleNotes() {
+    var pool = view === 'trash' ? trashed() : live();
+    var items = pool.filter(function (n) {
+      if (view !== 'trash') {
+        if (folderFilter !== null && (n.folder || '') !== folderFilter) return false;
+        for (var t in tagFilter) if (n.tags.indexOf(t) < 0) return false;
+      }
+      if (searchIds && searchIds.indexOf(n.id) < 0) return false;
+      return true;
+    });
+    if (searchIds) {
+      items.sort(function (a, b) { return searchIds.indexOf(a.id) - searchIds.indexOf(b.id); });
+    } else if (view === 'trash') {
+      items.sort(function (a, b) { return b.deleted_at - a.deleted_at; });
+    } else {
+      items.sort(function (a, b) {
+        if (!!b.pinned !== !!a.pinned) return b.pinned ? 1 : -1;
+        return (b.updated_at || 0) - (a.updated_at || 0);
+      });
+    }
+    return items;
+  }
+
+  function renderNav() {
+    $('cnt-all').textContent = live().length;
+    $('cnt-unfiled').textContent = live().filter(function (n) { return !n.folder; }).length;
+    $('cnt-trash').textContent = trashed().length;
+    $('nav-all').className = 'nav-row' + (view === 'all' && folderFilter === null ? ' active' : '');
+    $('nav-unfiled').className = 'nav-row' + (view === 'all' && folderFilter === '' ? ' active' : '');
+    $('nav-trash').className = 'nav-row' + (view === 'trash' ? ' active' : '');
+    $('folder-list').innerHTML = folders.map(function (f) {
+      var cnt = live().filter(function (n) { return n.folder === f.id; }).length;
+      return '<div class="nav-row' + (view === 'all' && folderFilter === f.id ? ' active' : '') +
+        '" data-folder="' + esc(f.id) + '">📁 ' + esc(f.name) +
+        '<span class="ops"><button data-rename="' + esc(f.id) + '" title="重命名">✎</button>' +
+        '<button data-delfolder="' + esc(f.id) + '" title="删除文件夹">×</button></span>' +
+        '<span class="cnt">' + cnt + '</span></div>';
+    }).join('');
+    Array.prototype.forEach.call($('folder-list').querySelectorAll('[data-folder]'), function (el) {
+      el.onclick = function (ev) {
+        if (ev.target.hasAttribute('data-rename') || ev.target.hasAttribute('data-delfolder')) return;
+        view = 'all'; folderFilter = el.getAttribute('data-folder'); refresh();
+      };
+    });
+    Array.prototype.forEach.call($('folder-list').querySelectorAll('[data-rename]'), function (el) {
+      el.onclick = function () { renameFolder(el.getAttribute('data-rename')); };
+    });
+    Array.prototype.forEach.call($('folder-list').querySelectorAll('[data-delfolder]'), function (el) {
+      el.onclick = function () { deleteFolder(el.getAttribute('data-delfolder')); };
+    });
+    // Tag cloud, sized by frequency.
+    var counts = {};
+    live().forEach(function (n) { n.tags.forEach(function (t) { counts[t] = (counts[t] || 0) + 1; }); });
+    var tags = Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a] || (a < b ? -1 : 1); });
+    var max = tags.length ? counts[tags[0]] : 1;
+    $('tag-cloud').innerHTML = tags.length ? tags.map(function (t) {
+      var size = 12 + Math.round(5 * (counts[t] - 1) / Math.max(1, max - 1 || 1));
+      return '<span class="tag-chip' + (tagFilter[t] ? ' active' : '') + '" data-tag="' + esc(t) +
+        '" style="font-size:' + size + 'px">#' + esc(t) + ' <span class="cnt">' + counts[t] + '</span></span>';
+    }).join('') : '<div class="tag-none">暂无标签，在笔记里添加</div>';
+    Array.prototype.forEach.call($('tag-cloud').querySelectorAll('[data-tag]'), function (el) {
+      el.onclick = function () {
+        var t = el.getAttribute('data-tag');
+        if (tagFilter[t]) delete tagFilter[t]; else tagFilter[t] = true;
+        view = 'all'; refresh();
+      };
     });
   }
+
   function renderList() {
-    var q = $('search').value.trim().toLowerCase();
-    var items = sorted().filter(function (n) {
-      return !q || (n.title + '\n' + n.body).toLowerCase().indexOf(q) >= 0;
-    });
-    $('count').textContent = '共 ' + notes.length + ' 篇 · 数据存底座项目 ' + project;
+    var items = visibleNotes();
+    $('count').textContent = '共 ' + live().length + ' 篇' +
+      (searchIds ? ' · 全文搜索命中 ' + items.length : '') + ' · 数据存底座项目 ' + project;
     if (!items.length) {
       $('list').innerHTML = '<div class="empty">' +
-        (q ? '没有匹配「' + esc(q) + '」的笔记' : '还没有笔记<br>点「＋ 新建」写第一篇') + '</div>';
+        (searchIds ? '全文搜索没有命中' :
+         view === 'trash' ? '回收站是空的' : '这里还没有笔记<br>点「＋ 新建」写一篇') + '</div>';
       return;
     }
     $('list').innerHTML = items.map(function (n) {
-      var snippet = (n.body || '').replace(/[#>*`\-]/g, '').trim().slice(0, 80);
+      var snippet = (n.body || '').replace(/[#>*`\-|\[\]]/g, '').trim().slice(0, 80);
+      var meta = '<span>' + (view === 'trash' ? '删除于 ' + fmtTime(n.deleted_at) : fmtTime(n.updated_at)) + '</span>' +
+        (n.folder ? '<span>📁 ' + esc(folderName(n.folder)) + '</span>' : '') +
+        n.tags.map(function (t) { return '<span class="mini-tag">#' + esc(t) + '</span>'; }).join('');
       return '<div class="note' + (n.id === currentId ? ' selected' : '') + '" data-id="' + esc(n.id) + '">' +
-        '<div class="t">' + (n.pinned ? '<span class="pin">📌</span>' : '') +
+        '<div class="t">' + (n.pinned && view !== 'trash' ? '<span class="pin">📌</span>' : '') +
         '<span class="title">' + esc(n.title || '无标题') + '</span></div>' +
         (snippet ? '<div class="s">' + esc(snippet) + '</div>' : '') +
-        '<div class="d">' + fmtTime(n.updated_at) + '</div></div>';
+        '<div class="d">' + meta + '</div></div>';
     }).join('');
     Array.prototype.forEach.call($('list').querySelectorAll('.note'), function (el) {
       el.onclick = function () { select(el.getAttribute('data-id')); };
     });
   }
+  function refresh() { renderNav(); renderList(); }
 
   function current() { return notes.find(function (n) { return n.id === currentId; }) || null; }
+
+  function renderMeta() {
+    var n = current();
+    var sel = $('folder-select');
+    sel.innerHTML = '<option value="">📥 未分类</option>' + folders.map(function (f) {
+      return '<option value="' + esc(f.id) + '">📁 ' + esc(f.name) + '</option>';
+    }).join('');
+    if (n) sel.value = n.folder || '';
+    $('tag-chips').innerHTML = n ? n.tags.map(function (t) {
+      return '<span class="chip">#' + esc(t) + '<button data-untag="' + esc(t) + '" title="移除标签">×</button></span>';
+    }).join(' ') : '';
+    Array.prototype.forEach.call($('tag-chips').querySelectorAll('[data-untag]'), function (el) {
+      el.onclick = function () {
+        var t = el.getAttribute('data-untag');
+        n.tags = n.tags.filter(function (x) { return x !== t; });
+        dirty = true; renderMeta(); refresh(); flushSave();
+      };
+    });
+    $('file-chips').innerHTML = n ? n.attachments.map(function (a) {
+      return '<span class="chip file">🖼 ' + esc(a.name) +
+        '<button data-delfile="' + esc(a.id) + '" title="删除图片并清理文件">×</button></span>';
+    }).join(' ') : '';
+    Array.prototype.forEach.call($('file-chips').querySelectorAll('[data-delfile]'), function (el) {
+      el.onclick = function () { removeAttachment(el.getAttribute('data-delfile')); };
+    });
+  }
 
   function select(id) {
     flushSave();
@@ -195,18 +404,29 @@
     var n = current();
     $('editor').style.display = n ? 'flex' : 'none';
     $('placeholder').style.display = n ? 'none' : 'flex';
+    var inTrash = !!(n && n.deleted_at);
+    $('trash-banner').style.display = inTrash ? 'flex' : 'none';
     if (n) {
       $('title').value = n.title || '';
       $('body').value = n.body || '';
+      $('title').disabled = inTrash;
+      $('body').disabled = inTrash;
+      $('tag-input').disabled = inTrash;
+      $('folder-select').disabled = inTrash;
+      $('delete-btn').style.display = inTrash ? 'none' : '';
+      $('pin-btn').style.display = inTrash ? 'none' : '';
+      $('attach-btn').style.display = inTrash ? 'none' : '';
       $('pin-btn').textContent = n.pinned ? '取消置顶' : '置顶';
-      $('save-state').textContent = '已保存 · ' + fmtTime(n.updated_at);
-      setMode('edit');
+      $('save-state').textContent = inTrash ? '已删除 · ' + fmtTime(n.deleted_at)
+        : '已保存 · ' + fmtTime(n.updated_at);
+      renderMeta();
+      setMode(inTrash ? 'preview' : 'edit');
     }
     renderList();
   }
 
   function markDirty() {
-    var n = current(); if (!n) return;
+    var n = current(); if (!n || n.deleted_at) return;
     n.title = $('title').value;
     n.body = $('body').value;
     dirty = true;
@@ -215,49 +435,88 @@
     clearTimeout(saveTimer);
     saveTimer = setTimeout(flushSave, 600);
   }
+  function saveNote(n) {
+    n.updated_at = Date.now();
+    return notesApi('/' + encodeURIComponent(n.id),
+      { method: 'PUT', body: JSON.stringify(n) });
+  }
   function flushSave() {
     clearTimeout(saveTimer);
     var n = current();
     if (!n || !dirty) return Promise.resolve();
     dirty = false;
-    n.updated_at = Date.now();
-    return api('/' + encodeURIComponent(n.id), { method: 'PUT', body: JSON.stringify(n) })
-      .then(function () { clearError(); $('save-state').textContent = '已保存 · ' + fmtTime(n.updated_at); renderList(); })
+    return saveNote(n)
+      .then(function () { clearError(); $('save-state').textContent = '已保存 · ' + fmtTime(n.updated_at); refresh(); })
       .catch(function (e) { dirty = true; showError(e); });
   }
-
-  function setMode(mode) {
-    var preview = mode === 'preview';
-    $('mode-edit').className = preview ? '' : 'active';
-    $('mode-preview').className = preview ? 'active' : '';
-    $('body').style.display = preview ? 'none' : 'block';
-    $('preview').style.display = preview ? 'block' : 'none';
-    if (preview) $('preview').innerHTML = renderMarkdown($('body').value) || '<p style="color:#9aa0a6">（空）</p>';
+</script>
+<script>
+  // ---- Markdown (escaped first): headings, bold/italic/strike,
+  // inline+block code with lightweight highlighting, lists, task
+  // lists, tables, blockquote, hr, links, images (jm-file: refs
+  // resolve to the files API with the capability token).
+  function highlightCode(src) {
+    var re = /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b(const|let|var|function|return|if|else|for|while|class|struct|impl|fn|pub|use|import|from|export|new|await|async|def|print|true|false|null|None|self|this)\b|\b(\d+(?:\.\d+)?)\b/g;
+    var out = '', last = 0, m;
+    while ((m = re.exec(src))) {
+      out += esc(src.slice(last, m.index));
+      var cls = m[1] ? 'tok-com' : m[2] ? 'tok-str' : m[3] ? 'tok-kw' : 'tok-num';
+      out += '<span class="' + cls + '">' + esc(m[0]) + '</span>';
+      last = m.index + m[0].length;
+    }
+    return out + esc(src.slice(last));
   }
-
-  // Minimal Markdown: headings, bold/italic, inline+block code,
-  // lists, blockquote, hr, links. Everything is escaped first.
   function renderMarkdown(src) {
     var lines = String(src || '').split('\n'), html = [], inCode = false, code = [], list = null;
     function inline(s) {
       return esc(s)
+        .replace(/!\[([^\]]*)\]\(jm-file:([^\s)]+)\)/g, function (_, alt, id) {
+          return '<img alt="' + alt + '" src="' + esc(fileUrl(decodeURIComponent(id))) + '">';
+        })
+        .replace(/!\[([^\]]*)\]\((https?:[^)\s]+)\)/g, '<img alt="$1" src="$2">')
         .replace(/`([^`]+)`/g, '<code>$1</code>')
         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/~~([^~]+)~~/g, '<del>$1</del>')
         .replace(/\*([^*]+)\*/g, '<em>$1</em>')
         .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
     }
     function closeList() { if (list) { html.push('</' + list + '>'); list = null; } }
-    lines.forEach(function (line) {
+    function cells(line) {
+      return line.trim().replace(/^\||\|$/g, '').split('|').map(function (c) { return c.trim(); });
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i], m;
       if (/^```/.test(line)) {
-        if (inCode) { html.push('<pre><code>' + esc(code.join('\n')) + '</code></pre>'); code = []; inCode = false; }
+        if (inCode) { html.push('<pre><code>' + highlightCode(code.join('\n')) + '</code></pre>'); code = []; inCode = false; }
         else { closeList(); inCode = true; }
-        return;
+        continue;
       }
-      if (inCode) { code.push(line); return; }
-      var m;
-      if ((m = line.match(/^(#{1,3})\s+(.*)/))) { closeList(); html.push('<h' + m[1].length + '>' + inline(m[2]) + '</h' + m[1].length + '>'); }
+      if (inCode) { code.push(line); continue; }
+      // Table: header row + |---| separator + body rows.
+      if (line.indexOf('|') >= 0 && i + 1 < lines.length &&
+          /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1]) && lines[i + 1].indexOf('-') >= 0) {
+        closeList();
+        var head = cells(line), rows = [];
+        i += 2;
+        while (i < lines.length && lines[i].indexOf('|') >= 0 && lines[i].trim()) {
+          rows.push(cells(lines[i])); i++;
+        }
+        i--;
+        html.push('<table><thead><tr>' + head.map(function (c) { return '<th>' + inline(c) + '</th>'; }).join('') +
+          '</tr></thead><tbody>' + rows.map(function (r) {
+            return '<tr>' + head.map(function (_, j) { return '<td>' + inline(r[j] || '') + '</td>'; }).join('') + '</tr>';
+          }).join('') + '</tbody></table>');
+        continue;
+      }
+      if ((m = line.match(/^(#{1,6})\s+(.*)/))) { closeList(); html.push('<h' + m[1].length + '>' + inline(m[2]) + '</h' + m[1].length + '>'); }
       else if (/^\s*---+\s*$/.test(line)) { closeList(); html.push('<hr>'); }
       else if ((m = line.match(/^>\s?(.*)/))) { closeList(); html.push('<blockquote>' + inline(m[1]) + '</blockquote>'); }
+      else if ((m = line.match(/^\s*[-*]\s+\[( |x|X)\]\s+(.*)/))) {
+        if (list !== 'ul') { closeList(); html.push('<ul>'); list = 'ul'; }
+        var done = m[1].toLowerCase() === 'x';
+        html.push('<li class="task' + (done ? ' done' : '') + '"><input type="checkbox" data-task-line="' + i + '"' +
+          (done ? ' checked' : '') + '>' + inline(m[2]) + '</li>');
+      }
       else if ((m = line.match(/^\s*[-*]\s+(.*)/))) {
         if (list !== 'ul') { closeList(); html.push('<ul>'); list = 'ul'; }
         html.push('<li>' + inline(m[1]) + '</li>');
@@ -266,31 +525,210 @@
         html.push('<li>' + inline(m[1]) + '</li>');
       } else if (line.trim() === '') { closeList(); }
       else { closeList(); html.push('<p>' + inline(line) + '</p>'); }
-    });
-    if (inCode) html.push('<pre><code>' + esc(code.join('\n')) + '</code></pre>');
+    }
+    if (inCode) html.push('<pre><code>' + highlightCode(code.join('\n')) + '</code></pre>');
     closeList();
     return html.join('\n');
   }
+  function setMode(mode) {
+    var preview = mode === 'preview';
+    $('mode-edit').className = preview ? '' : 'active';
+    $('mode-preview').className = preview ? 'active' : '';
+    $('body').style.display = preview ? 'none' : 'block';
+    $('preview').style.display = preview ? 'block' : 'none';
+    if (preview) {
+      $('preview').innerHTML = renderMarkdown($('body').value) || '<p style="color:#9aa0a6">（空）</p>';
+      Array.prototype.forEach.call($('preview').querySelectorAll('[data-task-line]'), function (box) {
+        box.onchange = function () {
+          var n = current(); if (!n || n.deleted_at) { box.checked = !box.checked; return; }
+          var lines = $('body').value.split('\n');
+          var idx = Number(box.getAttribute('data-task-line'));
+          lines[idx] = lines[idx].replace(/\[( |x|X)\]/, box.checked ? '[x]' : '[ ]');
+          $('body').value = lines.join('\n');
+          markDirty(); setMode('preview');
+        };
+      });
+    }
+  }
 
+  // ---- Attachments -------------------------------------------------
+  function uploadImage(file) {
+    var n = current();
+    if (!n || n.deleted_at) return Promise.resolve();
+    if (!/^image\//.test(file.type)) { showError(new Error('只支持图片附件：' + file.name)); return Promise.resolve(); }
+    if (file.size > 10 * 1024 * 1024) { showError(new Error('图片超过 10MB：' + file.name)); return Promise.resolve(); }
+    return new Promise(function (resolve) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        api('/files', { method: 'POST', body: JSON.stringify({ name: file.name || 'image.png', data: reader.result }) })
+          .then(function (res) {
+            n.attachments.push({ id: res.id, name: res.name });
+            var ta = $('body'), pos = ta.selectionStart || ta.value.length;
+            var md = '\n![' + res.name + '](jm-file:' + res.id + ')\n';
+            ta.value = ta.value.slice(0, pos) + md + ta.value.slice(pos);
+            clearError(); renderMeta(); markDirty(); flushSave();
+            resolve();
+          }).catch(function (e) { showError(e); resolve(); });
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+  function removeAttachment(id) {
+    var n = current(); if (!n) return;
+    api('/files/' + encodeURIComponent(id), { method: 'DELETE' })
+      .catch(function () { /* already gone: still drop the ref */ })
+      .then(function () {
+        n.attachments = n.attachments.filter(function (a) { return a.id !== id; });
+        var re = new RegExp('!\\[[^\\]]*\\]\\(jm-file:' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\)\\n?', 'g');
+        $('body').value = $('body').value.replace(re, '');
+        renderMeta(); markDirty(); flushSave();
+        if ($('preview').style.display === 'block') setMode('preview');
+      });
+  }
+  $('attach-btn').onclick = function () { $('file-input').click(); };
+  $('file-input').onchange = function () {
+    Array.prototype.forEach.call($('file-input').files, uploadImage);
+    $('file-input').value = '';
+  };
+  $('body').addEventListener('paste', function (ev) {
+    var files = [];
+    Array.prototype.forEach.call((ev.clipboardData || {}).items || [], function (item) {
+      if (item.kind === 'file') { var f = item.getAsFile(); if (f) files.push(f); }
+    });
+    if (files.length) { ev.preventDefault(); files.forEach(uploadImage); }
+  });
+  ['dragenter', 'dragover'].forEach(function (t) {
+    $('editor').addEventListener(t, function (ev) { ev.preventDefault(); $('editor').classList.add('dragover'); });
+  });
+  ['dragleave', 'drop'].forEach(function (t) {
+    $('editor').addEventListener(t, function (ev) { ev.preventDefault(); $('editor').classList.remove('dragover'); });
+  });
+  $('editor').addEventListener('drop', function (ev) {
+    Array.prototype.forEach.call((ev.dataTransfer || {}).files || [], uploadImage);
+  });
+
+  // ---- Folders -----------------------------------------------------
+  function newFolder() {
+    var name = prompt('文件夹名称');
+    if (!name || !name.trim()) return;
+    var f = { id: 'folder-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: name.trim(), created_at: Date.now() };
+    foldersApi('/' + encodeURIComponent(f.id), { method: 'PUT', body: JSON.stringify(f) })
+      .then(function () { folders.push(f); clearError(); renderMeta(); refresh(); })
+      .catch(showError);
+  }
+  function renameFolder(id) {
+    var f = folders.find(function (x) { return x.id === id; }); if (!f) return;
+    var name = prompt('重命名文件夹', f.name);
+    if (!name || !name.trim()) return;
+    f.name = name.trim();
+    foldersApi('/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(f) })
+      .then(function () { renderMeta(); refresh(); }).catch(showError);
+  }
+  function deleteFolder(id) {
+    var f = folders.find(function (x) { return x.id === id; }); if (!f) return;
+    if (!confirm('删除文件夹「' + f.name + '」？里面的笔记会移到未分类，不会删除。')) return;
+    var moved = notes.filter(function (n) { return n.folder === id; });
+    moved.forEach(function (n) { n.folder = ''; });
+    Promise.all(moved.map(saveNote))
+      .then(function () { return foldersApi('/' + encodeURIComponent(id), { method: 'DELETE' }); })
+      .then(function () {
+        folders = folders.filter(function (x) { return x.id !== id; });
+        if (folderFilter === id) folderFilter = null;
+        renderMeta(); refresh();
+      }).catch(showError);
+  }
+  $('new-folder').onclick = newFolder;
+  $('folder-select').onchange = function () {
+    var n = current(); if (!n) return;
+    n.folder = $('folder-select').value;
+    dirty = true; refresh(); flushSave();
+  };
+
+  // ---- Tags --------------------------------------------------------
+  $('tag-input').addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter' && ev.key !== ',') return;
+    ev.preventDefault();
+    var n = current(); if (!n) return;
+    var t = $('tag-input').value.trim().replace(/^#/, '');
+    $('tag-input').value = '';
+    if (!t || n.tags.indexOf(t) >= 0) return;
+    n.tags.push(t);
+    dirty = true; renderMeta(); refresh(); flushSave();
+  });
+
+  // ---- Trash / export ----------------------------------------------
+  function purgeNote(n) {
+    var cleanups = n.attachments.map(function (a) {
+      return api('/files/' + encodeURIComponent(a.id), { method: 'DELETE' }).catch(function () {});
+    });
+    return Promise.all(cleanups).then(function () {
+      return notesApi('/' + encodeURIComponent(n.id), { method: 'DELETE' });
+    }).then(function () {
+      notes = notes.filter(function (x) { return x.id !== n.id; });
+    });
+  }
+  $('restore-btn').onclick = function () {
+    var n = current(); if (!n) return;
+    n.deleted_at = 0;
+    saveNote(n).then(function () { view = 'all'; refresh(); select(n.id); }).catch(showError);
+  };
+  $('purge-btn').onclick = function () {
+    var n = current(); if (!n) return;
+    if (!confirm('彻底删除「' + (n.title || '无标题') + '」？图片附件一并清理，不可恢复。')) return;
+    purgeNote(n).then(function () {
+      dirty = false;
+      var rest = visibleNotes();
+      refresh(); select(rest.length ? rest[0].id : null);
+    }).catch(showError);
+  };
+  $('empty-trash-btn').onclick = function () {
+    var all = trashed(); if (!all.length) return;
+    if (!confirm('清空回收站（' + all.length + ' 篇）？不可恢复。')) return;
+    Promise.all(all.map(purgeNote)).then(function () {
+      view = 'all'; refresh(); select(null);
+    }).catch(showError);
+  };
+  $('export-btn').onclick = function () {
+    var n = current(); if (!n) return;
+    var body = (n.body || '').replace(/\(jm-file:([^\s)]+)\)/g, function (_, id) {
+      return '(' + BASE + '/files/' + id + ')';
+    });
+    var fm = '---\ntitle: ' + (n.title || '无标题') +
+      '\ntags: [' + n.tags.join(', ') + ']' +
+      (n.folder ? '\nfolder: ' + folderName(n.folder) : '') +
+      '\ncreated_at: ' + new Date(n.created_at).toISOString() +
+      '\nupdated_at: ' + new Date(n.updated_at).toISOString() + '\n---\n\n';
+    var text = fm + '# ' + (n.title || '无标题') + '\n\n' + body + '\n';
+    var blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (n.title || '无标题').replace(/[\\/:*?"<>|]/g, '_') + '.md';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  };
+
+  // ---- Main actions --------------------------------------------------
   $('new-note').onclick = function () {
     flushSave();
     var now = Date.now();
-    var n = { id: 'note-' + now.toString(36) + Math.random().toString(36).slice(2, 7),
-      title: '', body: '', pinned: false, created_at: now, updated_at: now };
-    api('/' + encodeURIComponent(n.id), { method: 'PUT', body: JSON.stringify(n) })
-      .then(function () { notes.push(n); clearError(); select(n.id); $('title').focus(); })
-      .catch(showError);
+    var n = normalize({ id: 'note-' + now.toString(36) + Math.random().toString(36).slice(2, 7),
+      title: '', body: '', pinned: false,
+      tags: Object.keys(tagFilter), folder: folderFilter || '',
+      created_at: now, updated_at: now });
+    saveNote(n).then(function () {
+      notes.push(n); view = 'all'; clearError(); refresh(); select(n.id); $('title').focus();
+    }).catch(showError);
   };
   $('delete-btn').onclick = function () {
     var n = current(); if (!n) return;
-    if (!confirm('删除笔记「' + (n.title || '无标题') + '」？')) return;
-    api('/' + encodeURIComponent(n.id), { method: 'DELETE' })
-      .then(function () {
-        notes = notes.filter(function (x) { return x.id !== n.id; });
-        dirty = false; currentId = null;
-        var rest = sorted();
-        select(rest.length ? rest[0].id : null);
-      }).catch(showError);
+    if (!confirm('把「' + (n.title || '无标题') + '」移到回收站？')) return;
+    n.deleted_at = Date.now();
+    dirty = false;
+    saveNote(n).then(function () {
+      var rest = visibleNotes();
+      refresh(); select(rest.length ? rest[0].id : null);
+    }).catch(showError);
   };
   $('pin-btn').onclick = function () {
     var n = current(); if (!n) return;
@@ -298,18 +736,49 @@
     $('pin-btn').textContent = n.pinned ? '取消置顶' : '置顶';
     dirty = true; flushSave();
   };
+  $('nav-all').onclick = function () { view = 'all'; folderFilter = null; refresh(); };
+  $('nav-unfiled').onclick = function () { view = 'all'; folderFilter = ''; refresh(); };
+  $('nav-trash').onclick = function () {
+    view = 'trash'; refresh();
+    var items = visibleNotes();
+    select(items.length ? items[0].id : null);
+  };
   $('title').oninput = markDirty;
   $('body').oninput = markDirty;
-  $('search').oninput = renderList;
   $('mode-edit').onclick = function () { setMode('edit'); };
   $('mode-preview').onclick = function () { setMode('preview'); };
   window.addEventListener('beforeunload', function () { if (dirty) flushSave(); });
 
-  api('').then(function (res) {
-    notes = (res.documents || []).filter(function (d) { return d && d.id; });
-    var items = sorted();
+  // Full-text search via the daemon FTS index (trigram; Chinese
+  // substrings work). Falls back to local scan if search fails.
+  $('search').oninput = function () {
+    clearTimeout(searchTimer);
+    var q = $('search').value.trim();
+    if (!q) { searchIds = null; renderList(); return; }
+    searchTimer = setTimeout(function () {
+      notesApi('/search', { method: 'POST', body: JSON.stringify({ q: q, limit: 200 }) })
+        .then(function (res) {
+          searchIds = (res.documents || []).map(function (d) { return d.id; });
+          clearError(); renderList();
+        })
+        .catch(function () {
+          var needle = q.toLowerCase();
+          searchIds = notes.filter(function (n) {
+            return (n.title + '\n' + n.body).toLowerCase().indexOf(needle) >= 0;
+          }).map(function (n) { return n.id; });
+          renderList();
+        });
+    }, 300);
+  };
+
+  Promise.all([notesApi(''), foldersApi('')]).then(function (res) {
+    notes = (res[0].documents || []).filter(function (d) { return d && d.id; }).map(normalize);
+    folders = (res[1].documents || []).filter(function (d) { return d && d.id && d.name; });
+    folders.sort(function (a, b) { return (a.created_at || 0) - (b.created_at || 0); });
+    refresh();
+    var items = visibleNotes();
     select(items.length ? items[0].id : null);
-  }).catch(function (e) { showError(e); renderList(); });
+  }).catch(function (e) { showError(e); refresh(); });
 </script>
 </body>
 </html>

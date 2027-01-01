@@ -23,7 +23,7 @@ jmspace 是一个本地软件底座：小工具 APP（笔记、多维表格、�
 | `read_data` | 读 project 的 KV / collections | 只读 |
 | `list_tasks` | 列定时任务 | 只读 |
 | `submit_app` | 提交你写好的 APP | **待批准**：用户在设置→MCP 区批准后才安装 |
-| `write_data` | 提议写 KV / 文档 | **待批准**：批准前数据不变 |
+| `write_data` | 写 KV / 文档到数据分叉 | **待批准合并**：主数据不变，用户看 diff 批准才生效，可 undo |
 | `create_task` | 提议建定时任务 | **待批准**：批准后才创建 |
 
 写操作提交后，明确告诉用户去 **jmspace 设置 → MCP 区** 查看并批准，
@@ -107,7 +107,11 @@ POST /api/ai/chat  body: {"messages":[{"role":"user","content":"..."}]}
   加 `id` 读单个。
 - `write_data` 的 op：`kv_put {key, value}`、`kv_delete {key}`、
   `doc_put {collection, id?, document}`、`doc_delete {collection, id}`。
-  提交后提醒用户批准；批准前不要假设已生效。
+  写入先进数据分叉（主数据不变），返回 `fork_id` 与 diff；后续写入带
+  `fork_id` 追加到同一分叉，用户一次审查合并。`read_data` 带 `fork_id`
+  读分叉视图。提醒用户在设置→MCP 区或 Console「分叉审查」批准合并；
+  批准前不要假设已生效。合并冲突（分叉期间主数据被改）时批准会失败，
+  需用户在 Console 选分叉覆盖或保留主数据。
 
 ## 定时任务（create_task）
 
@@ -126,7 +130,7 @@ POST /api/ai/chat  body: {"messages":[{"role":"user","content":"..."}]}
 - `kind:"function"` 调 APP 后端 `base.schedule` 处理函数；
   `kind:"crawl"` 抓网页：`params: {"url": "...", "collection": "prices"}`，
   目标域名须在 APP manifest 的 fetch_hosts 白名单内。
-- schedule 二选一：`cron`（5 段，**UTC**）或 `interval_secs`。
+- schedule 二选一：`cron`（5 段，`schedule.timezone` IANA 时区墙钟，不填为 daemon 系统时区）或 `interval_secs`；可选 `max_retries`/`retry_backoff_secs`/`timeout_secs`。
 - 同样待批准；运行时底座复检 APP 的 `tasks` 权限，
   APP 没声明 tasks 的任务批准了也不会跑——先确认 `list_apps` 里该 APP 的权限。
 

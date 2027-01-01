@@ -1,0 +1,1 @@
+{"color":"#4f7cff","description":"{{APP_NAME}}（单文件模板）","entry":"index.html","icon":"🧩","id":"{{APP_ID}}","name":"{{APP_NAME}}","permissions":["data.kv","data.collections"],"static":true,"version":"0.1.0"}

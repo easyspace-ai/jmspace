@@ -67,12 +67,44 @@
   #output .ret { color: #174ea6; }
   #output .err { color: #a50e0e; }
   #output .meta { color: #80868b; }
+  .editor-stack { flex: 1; position: relative; min-width: 0; }
+  #highlight {
+    position: absolute; inset: 0; padding: 12px; overflow: hidden;
+    font: 13px/1.55 ui-monospace, Menlo, Consolas, monospace; white-space: pre;
+    pointer-events: none; color: #202124;
+  }
+  #code { position: absolute; inset: 0; width: 100%; height: 100%;
+    background: transparent; color: transparent; caret-color: #202124; }
+  #code::selection { background: rgba(26,115,232,.25); }
+  .tok-kw { color: #7b1fa2; font-weight: 600; }
+  .tok-str { color: #137333; }
+  .tok-num { color: #b06000; }
+  .tok-com { color: #80868b; font-style: italic; }
+  .tok-base { color: #174ea6; font-weight: 600; }
+  .tok-match { background: #fde293; border-radius: 3px; outline: 1px solid #f9ab00; }
+  table.result { border-collapse: collapse; margin: 6px 0; font-size: 12px;
+    font-family: -apple-system, "PingFang SC", sans-serif; }
+  table.result th, table.result td { border: 1px solid #dadce0; padding: 4px 8px;
+    text-align: left; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  table.result th { background: #f1f3f4; font-weight: 600; }
+  .view-toggle { padding: 2px 10px; font-size: 11px; border-radius: 999px; margin: 4px 0; }
+  #history-wrap { border-top: 1px solid #e8eaed; max-height: 38%; display: flex;
+    flex-direction: column; min-height: 0; }
+  #history-wrap h2 { border-bottom: 0; }
+  #history { overflow: auto; padding: 0 14px 10px; font-size: 12px;
+    font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .hist-row { display: flex; gap: 8px; align-items: center; padding: 3px 0;
+    border-bottom: 1px dashed #eef0f2; white-space: nowrap; }
+  .hist-row .path { flex: 1; overflow: hidden; text-overflow: ellipsis; color: #3c4043; }
+  .hist-row .st-ok { color: #137333; } .hist-row .st-err { color: #a50e0e; }
+  .hist-row button { padding: 2px 10px; font-size: 11px; border-radius: 999px; }
+  .bar .sep { width: 1px; height: 22px; background: #dadce0; }
 </style>
 </head>
 <body>
   <h1>Playground</h1>
   <p class="sub">写 JS 直接调底座后端验证：代码里可用 <code>base</code>（kv / collection / files / ai / fn / tasks / health），
-     支持 await 与 return，console.log 输出到右侧。运行：按钮或 Cmd/Ctrl+Enter。令牌只在宿主进程，页面拿不到。</p>
+     支持 await 与 return，console.log 输出到右侧（数组对象自动表格渲染，可切 JSON）。运行：按钮或 Cmd/Ctrl+Enter；保存片段 Cmd/Ctrl+S。令牌只在宿主进程，页面拿不到。</p>
 
   <div class="bar">
     <label for="project">目标 project</label>
@@ -81,9 +113,14 @@
     <select id="example"><option value="">选择示例载入…</option></select>
     <label for="snippet">我的片段</label>
     <select id="snippet"><option value="">选择片段载入…</option></select>
+    <input type="text" id="snippet-search" placeholder="搜索片段…" style="width:110px">
     <input type="text" id="snippet-name" placeholder="片段名" style="width:120px">
-    <button id="snippet-save">保存片段</button>
+    <button id="snippet-save" title="Ctrl/Cmd+S">保存片段</button>
+    <button id="snippet-rename">重命名</button>
     <button id="snippet-delete">删除片段</button>
+    <button id="snippet-export">导出</button>
+    <button id="snippet-import-btn">导入</button>
+    <input type="file" id="snippet-import" accept=".json,application/json" style="display:none">
     <span style="flex:1"></span>
     <button id="clear">清空输出</button>
     <button class="primary" id="run">▶ 运行</button>
@@ -95,12 +132,20 @@
       <h2><span>代码（async 作用域，可 await / return）</span><span>base.project = 当前 project</span></h2>
       <div class="editor-wrap">
         <div id="gutter">1</div>
-        <textarea id="code" spellcheck="false"></textarea>
+        <div class="editor-stack">
+          <pre id="highlight" aria-hidden="true"></pre>
+          <textarea id="code" spellcheck="false"></textarea>
+        </div>
       </div>
     </div>
     <div class="pane">
       <h2><span>输出控制台</span><span id="elapsed"></span></h2>
       <div id="output"></div>
+      <div id="history-wrap">
+        <h2><span>请求历史（每次 base 调用）</span>
+          <span><button class="view-toggle" id="history-clear">清空历史</button></span></h2>
+        <div id="history"><div class="hist-row"><span class="path">暂无请求</span></div></div>
+      </div>
     </div>
   </div>
 
@@ -115,18 +160,78 @@
   // ---- bridge transport: host proxies with the capability token ----
   var nextReqId = 1;
   var pending = {};
+  // Realtime frames pushed by the host SSE relay.
+  var subs = {};
+  window.__basePlaygroundOnEvent = function (r) {
+    var sub = subs[r.id];
+    if (!sub) return;
+    if (r.event === 'error') { if (sub.onError) sub.onError(r.data); return; }
+    if (r.event === 'resync') { if (sub.onResync) sub.onResync(r.data); return; }
+    if (r.data && r.data.kind === 'project.restored' && sub.onResync) sub.onResync(r.data);
+    if (sub.onEvent) sub.onEvent(r.data);
+  };
   window.__basePlaygroundOnResponse = function (r) {
     var p = pending[r.id];
     if (!p) return;
     delete pending[r.id];
     p.resolve(r);
   };
-  function reqRaw(project, method, path, body) {
+  // End-user session from base.auth.login/register, kept in page
+  // memory across runs and forwarded by the host as
+  // X-JM-User-Session (require_auth projects need it).
+  var userSession = null;
+  // ---- request history: every proxied base call, replayable ----
+  var requestHistory = [];
+  function recordHistory(entry) {
+    requestHistory.unshift(entry);
+    if (requestHistory.length > 100) requestHistory.length = 100;
+    renderHistory();
+  }
+  function renderHistory() {
+    var el = document.getElementById('history');
+    if (!el) return;
+    if (!requestHistory.length) {
+      el.innerHTML = '<div class="hist-row"><span class="path">暂无请求</span></div>';
+      return;
+    }
+    el.innerHTML = requestHistory.map(function (h, i) {
+      var cls = h.status >= 200 && h.status < 300 ? 'st-ok' : 'st-err';
+      return '<div class="hist-row" data-hist="' + i + '">' +
+        '<span>' + esc(h.method) + '</span>' +
+        '<span class="path" title="' + esc(h.project + ' ' + h.path) + '">' +
+          esc(h.path) + '</span>' +
+        '<span class="' + cls + '">' + h.status + '</span>' +
+        '<span>' + h.ms + 'ms</span>' +
+        '<button data-replay="' + i + '">回放</button></div>';
+    }).join('');
+    Array.prototype.forEach.call(el.querySelectorAll('[data-replay]'), function (b) {
+      b.onclick = function () { replayHistory(Number(b.getAttribute('data-replay'))); };
+    });
+  }
+  async function replayHistory(i) {
+    var h = requestHistory[i];
+    if (!h) return;
+    print('meta', '↻ 回放 ' + h.method + ' ' + h.path + ' @ ' + h.project);
+    try {
+      var r = await reqRaw(h.project, h.method, h.path, h.body, true);
+      var data = r.body;
+      try { data = JSON.parse(r.body); } catch (e) {}
+      print(r.status < 300 ? 'ret' : 'err', '⇐ ' + r.status + ' ' + fmt(data));
+    } catch (e) { print('err', '✗ 回放失败：' + e.message); }
+  }
+  function reqRaw(project, method, path, body, isReplay) {
+    var startedAt = performance.now();
     return new Promise(function (resolve, reject) {
       var id = nextReqId++;
-      pending[id] = { resolve: resolve };
+      pending[id] = { resolve: function (r) {
+        recordHistory({ project: project, method: method, path: path,
+          body: body === undefined ? null : body, status: r.status,
+          ms: Math.round(performance.now() - startedAt), replay: !!isReplay });
+        resolve(r);
+      } };
       send({ type: 'playground_request', id: id, project: project,
-             method: method, path: path, body: body === undefined ? null : body });
+             method: method, path: path, body: body === undefined ? null : body,
+             user_session: userSession });
       setTimeout(function () {
         if (pending[id]) {
           delete pending[id];
@@ -192,6 +297,17 @@
           },
           async delete(id) {
             return (await request(base + '/' + encodeURIComponent(id), 'DELETE')) === null;
+          },
+          // 字段查询：{where:[{field,op,value}], orderBy:[{field,dir}], limit, offset}
+          // -> {documents, count, limit, offset}（count 为总匹配数）
+          async query(opts) {
+            return request(base + '/query', 'POST', opts || {});
+          },
+          // 全文搜索（FTS5 trigram，中文子串/英文部分词可搜）
+          async search(q, opts) {
+            opts = opts || {};
+            return request(base + '/search', 'POST',
+              { q: q, limit: opts.limit, offset: opts.offset });
           }
         };
       },
@@ -234,6 +350,94 @@
         async runs(id, limit) {
           return (await request('/jobs/' + encodeURIComponent(id) +
             '/runs?limit=' + (limit || 20))).runs;
+        },
+        // 部分更新：{enabled, max_retries, retry_backoff_secs, timeout_secs, schedule, ...}
+        async update(id, patch) {
+          return request('/jobs/' + encodeURIComponent(id), 'PUT', patch || {});
+        }
+      },
+      backup: {
+        async list() { return (await request('/backups')).backups; },
+        async create(opts) {
+          opts = opts || {};
+          return request('/backups', 'POST',
+            { label: opts.label || '', reason: opts.reason || 'manual' });
+        },
+        async restore(id) {
+          return request('/backups/' + encodeURIComponent(id) + '/restore', 'POST', {});
+        },
+        async delete(id) {
+          return (await request('/backups/' + encodeURIComponent(id), 'DELETE')) === null;
+        },
+        async schedule() { return request('/backups/schedule'); },
+        async setSchedule(opts) {
+          opts = opts || {};
+          return request('/backups/schedule', 'PUT',
+            { enabled: !!opts.enabled, interval_secs: opts.intervalSecs, keep: opts.keep });
+        }
+      },
+      auth: {
+        async config() { return request('/auth/config', 'GET'); },
+        async register(email, password) {
+          var d = await request('/auth/register', 'POST', { email: email, password: password });
+          userSession = d.session_token;
+          return d.user;
+        },
+        async login(email, password) {
+          var d = await request('/auth/login', 'POST', { email: email, password: password });
+          userSession = d.session_token;
+          return d.user;
+        },
+        async logout() {
+          try { await request('/auth/logout', 'POST', {}); }
+          finally { userSession = null; }
+        },
+        async me() {
+          try { return (await request('/auth/me', 'GET')).user; }
+          catch (e) {
+            if (String(e.message).indexOf('401') >= 0) return null;
+            throw e;
+          }
+        }
+      },
+      realtime: {
+        // Host relays the daemon SSE stream (token stays host-side);
+        // reconnect + Last-Event-ID replay happen in the host.
+        subscribe(opts) {
+          opts = opts || {};
+          var id = nextReqId++;
+          subs[id] = opts;
+          send({ type: 'playground_subscribe', id: id, project: project,
+                 collections: opts.collections || null, user_session: userSession });
+          return { close: function () {
+            delete subs[id];
+            send({ type: 'playground_unsubscribe', id: id });
+          } };
+        }
+      },
+      webhooks: {
+        async list() { return (await request('/webhooks')).webhooks; },
+        async create(opts) { return request('/webhooks', 'POST', opts || {}); },
+        async delete(id) {
+          return (await request('/webhooks/' + encodeURIComponent(id), 'DELETE')) === null;
+        },
+        async test(id) {
+          return request('/webhooks/' + encodeURIComponent(id) + '/test', 'POST', {});
+        },
+        async deliveries(limit) {
+          return (await request('/webhooks/deliveries?limit=' + (limit || 50))).deliveries;
+        },
+        async trigger(url, payload, opts) {
+          opts = opts || {};
+          return request('/webhooks/trigger', 'POST',
+            { url: url, payload: payload, event: opts.event, secret: opts.secret });
+        }
+      },
+      mail: {
+        async status() { return request('/mail/status', 'GET'); },
+        async send(opts) { return request('/mail/send', 'POST', opts || {}); },
+        async logs(limit) {
+          return (await request('/mail/logs?limit=' + (limit || 50))).logs;
         }
       },
       ai: {
@@ -256,6 +460,39 @@
             throw new Error('jm-daemon ' + r.status + ': ' + ((data && data.error) || r.body || ''));
           }
           return data.content;
+        },
+        // 流式对话（SSE）。注：Playground 经宿主代理，响应整包返回后
+        // 再逐帧回调 onDelta；真实 APP 里 SDK 是真流式。返回含 usage。
+        async chatStream(messages, opts) {
+          opts = opts || {};
+          var body = { messages: messages };
+          if (opts.temperature !== undefined) body.temperature = opts.temperature;
+          if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
+          if (opts.profile !== undefined) body.profile = opts.profile;
+          var r = await reqRaw(project, 'POST', '/api/ai/chat/stream', body);
+          if (r.status !== 200) {
+            var err = parse(r);
+            throw new Error('jm-daemon ' + r.status + ': ' +
+              ((err && err.error) || r.body || ''));
+          }
+          var content = '', done = null;
+          String(r.body || '').split('\n\n').forEach(function (frame) {
+            var event = 'message', data = '';
+            frame.split('\n').forEach(function (line) {
+              if (line.indexOf('event:') === 0) event = line.slice(6).trim();
+              else if (line.indexOf('data:') === 0) data += line.slice(5).trim();
+            });
+            if (!data) return;
+            var parsed = JSON.parse(data);
+            if (event === 'delta') {
+              content += parsed.delta || '';
+              if (opts.onDelta) opts.onDelta(parsed.delta || '');
+            } else if (event === 'done') done = parsed;
+            else if (event === 'error') throw new Error(parsed.error || 'AI 流式响应错误');
+          });
+          if (!done) throw new Error('AI 流式响应未正常结束');
+          return { content: done.content != null ? done.content : content,
+                   model: done.model, profile: done.profile, usage: done.usage };
         }
       }
     };
@@ -264,7 +501,8 @@
   var currentProject = 'playground';
   var PERM_LABELS = {
     'data.kv': 'KV 数据', 'data.collections': '文档数据', 'files': '文件',
-    'ai.chat': 'AI 网关', 'functions': '后端函数', 'tasks': '定时任务'
+    'ai.chat': 'AI 网关', 'functions': '后端函数', 'tasks': '定时任务',
+    'data.backup': '项目备份', 'webhooks': 'Webhook', 'mail.send': '发送邮件'
   };
 
   window.__basePlaygroundOnState = function (state) {
@@ -337,6 +575,23 @@
       'await customers.delete(b.id);',
       'console.log("删除李四后剩余:", (await customers.list()).length, "条");'
     )},
+    { id: 'query-search', name: '字段查询 + 全文搜索', project: 'playground', code: lines(
+      '// 字段查询与全文搜索：先种几条客户，再按条件查、按关键词搜',
+      'const customers = base.collection("customers");',
+      'await customers.put("q-zhangsan", { id: "q-zhangsan", name: "张三", amount: 150, status: "已成交", addr: { city: "上海" }, note: "老客户，续费意向强" });',
+      'await customers.put("q-lisi", { id: "q-lisi", name: "李四", amount: 80, status: "潜在", addr: { city: "北京" }, note: "新客户待跟进" });',
+      'await customers.put("q-alice", { id: "q-alice", name: "Alice", amount: 200, status: "已成交", addr: { city: "上海" }, note: "customer management" });',
+      'const r = await customers.query({',
+      '  where: [{ field: "addr.city", op: "eq", value: "上海" },',
+      '          { field: "amount", op: "gte", value: 100 }],',
+      '  orderBy: [{ field: "amount", dir: "desc" }], limit: 10',
+      '});',
+      'console.log("上海且金额>=100，共", r.count, "条:", r.documents.map(d => d.name + "/" + d.amount));',
+      'const hits = await customers.search("老客户");',
+      'console.log("全文搜索「老客户」:", hits.documents.map(d => d.name));',
+      'const hits2 = await customers.search("custom");',
+      'console.log("全文搜索「custom」（部分词）:", hits2.documents.map(d => d.name));'
+    )},
     { id: 'files', name: '文件上传下载', project: 'playground', code: lines(
       '// 文件：data URL 上传，按 project 隔离存储',
       'const text = "你好，jmspace Playground！\\n这是上传测试文件。";',
@@ -360,12 +615,115 @@
       '  console.log("模型回复:", reply);',
       '}'
     )},
-    { id: 'fn', name: '调用 bitable /fn/stats', project: 'bitable', code: lines(
+    { id: 'fn', name: '调用 bitable /fn/stats（共享模块）', project: 'bitable', code: lines(
       '// 后端 JS 函数：apps/bitable/functions/stats.js 注册的 GET /stats',
+      '// 其统计逻辑已抽到 functions/lib/stats-lib.js，入口文件相对导入：',
+      '//   import { computeStats } from "./lib/stats-lib.js";',
+      '// loader 只允许 functions/ 内相对路径，循环依赖报错，改动热重载。',
+      '// 函数内流式抓取（fetch_hosts 白名单内）：',
+      '//   const r = base.fetchStream(url, { maxBytes: 1048576 },',
+      '//     (text, i) => base.log("chunk", i, text.length));',
       '// 注意已自动切换到 bitable project（函数只属于它自己的 APP）',
       'const stats = await base.fn("/stats");',
       'console.log("多维表格统计:", JSON.stringify(stats, null, 2));',
       'return stats;'
+    )},
+    { id: 'auth', name: '用户认证 注册/登录/me', project: 'playground', code: lines(
+      '// 用户认证：每 project 独立用户库；第一个用户是 admin。',
+      '// 沙盒 project 默认不强制登录（require_auth 关），这里演示完整流程；',
+      '// 在 Console「用户」页给某 project 开启 require_auth 后，',
+      '// 未登录的数据调用会 401，登录后 session 会随后续调用自动带上。',
+      'console.log("认证配置:", await base.auth.config());',
+      'const email = "demo-" + Date.now() + "@example.com";',
+      'const user = await base.auth.register(email, "demo-password-123");',
+      'console.log("已注册并登录:", user);',
+      'console.log("me:", await base.auth.me());',
+      'await base.kv.set("auth-demo", { by: user.email });',
+      'console.log("登录状态下写 KV:", await base.kv.get("auth-demo"));',
+      'await base.auth.logout();',
+      'console.log("登出后 me:", await base.auth.me());',
+      'const again = await base.auth.login(email, "demo-password-123");',
+      'console.log("重新登录:", again);'
+    )},
+    { id: 'realtime', name: 'Realtime 订阅变更', project: 'playground', code: lines(
+      '// Realtime：订阅本 project 的文档/KV 变更（SSE，断线自动重连补发）。',
+      '// 订阅后自己写一条，看事件推回来；真实 APP 里用来做多人实时刷新。',
+      'const events = [];',
+      'const sub = base.realtime.subscribe({',
+      '  collections: ["customers", "kv"],',
+      '  onEvent: (ev) => { events.push(ev); console.log("收到事件:", ev.kind, ev.collection || "", ev.doc_id); },',
+      '  onResync: () => console.log("需要全量刷新（补发窗口已过或项目已恢复）"),',
+      '  onError: (e) => console.log("订阅错误:", e)',
+      '});',
+      'await new Promise(r => setTimeout(r, 600));',
+      'await base.collection("customers").put("cust-realtime", { id: "cust-realtime", name: "实时演示" });',
+      'await base.kv.set("realtime-demo", { at: Date.now() });',
+      'await new Promise(r => setTimeout(r, 1200));',
+      'sub.close();',
+      'console.log("共收到", events.length, "个事件:", JSON.stringify(events, null, 2));'
+    )},
+    { id: 'messaging', name: 'Webhook + 邮件', project: 'playground', code: lines(
+      '// 消息：出站 webhook（签名/重试/SSRF 校验）+ SMTP 邮件。',
+      '// 私网/回环目标会被 SSRF 拒绝（本地接收端请在 Console「消息」页',
+      '// 建订阅并勾选「允许私网」）；这里演示订阅管理与投递日志，',
+      '// 以及邮件未配置时的明确错误（配好 SMTP 后把 send 的注释打开）。',
+      'console.log("现有订阅:", await base.webhooks.list());',
+      'try {',
+      '  await base.webhooks.create({ url: "http://127.0.0.1:9000/hook", events: ["document.created"] });',
+      '} catch (e) { console.log("私网目标被拒（预期）:", e.message); }',
+      'console.log("最近投递:", await base.webhooks.deliveries(5));',
+      'console.log("邮件状态:", await base.mail.status());',
+      '// await base.mail.send({ to: "you@example.com",',
+      '//   subject: "你好 {{name}}", text: "来自 jmspace", vars: { name: "张三" } });',
+      'console.log("发送日志:", await base.mail.logs(5));'
+    )},
+    { id: 'backup', name: '项目备份 创建/列表/恢复', project: 'playground', code: lines(
+      '// 项目备份：整 project 快照成一个 .jmbak 包（DB+附件+校验清单）。',
+      '// 权限 data.backup；恢复前会自动快照当前状态（pre-restore）。',
+      'await base.kv.set("backup-demo", { v: 1 });',
+      'const bak = await base.backup.create({ label: "playground 演示" });',
+      'console.log("已创建备份:", bak.id, bak.bytes, "bytes");',
+      'await base.kv.set("backup-demo", { v: 2 });',
+      'console.log("改动后:", await base.kv.get("backup-demo"));',
+      'const restored = await base.backup.restore(bak.id);',
+      'console.log("已恢复:", restored);',
+      'console.log("恢复后（应回到 v:1）:", await base.kv.get("backup-demo"));',
+      'console.log("备份列表:", await base.backup.list());',
+      'console.log("定时备份计划:", await base.backup.schedule());'
+    )},
+    { id: 'apikey', name: 'API Key 说明（服务端调用）', project: 'playground', code: lines(
+      '// API Key：给服务端脚本/CI 的项目级机器凭证，替代主令牌。',
+      '// 管理只能在 Console「API Keys」页（或主令牌接口）：创建时选 scope',
+      '// 子集+可选过期，明文只显示一次（jm_key_…），可随时撤销。',
+      '// 服务端用法（Node）：',
+      '//   import { createClient } from "@jmspace/sdk";',
+      '//   const base = createClient({ baseUrl: "https://你的域名",',
+      '//     project: "crm", token: process.env.JM_API_KEY });',
+      '// Key 绑定 project+scope，越界 403；绕过 require_auth 用户门',
+      '// （机器凭证）；绝不能放进浏览器代码。Playground 里令牌在宿主，',
+      '// 这里无法也不应创建 Key——下面验证管理接口对 APP 令牌是拒绝的：',
+      'try {',
+      '  const r = await fetch("/api/projects/playground/api-keys");',
+      '  console.log("直连管理接口状态:", r.status);',
+      '} catch (e) { console.log("页面直连被拦（预期，令牌不在页面）:", e.message); }',
+      'console.log("结论：去 Console 建 Key，服务端用 JM_API_KEY 环境变量注入。");'
+    )},
+    { id: 'ai-stream', name: 'AI 流式 + 用量', project: 'playground', code: lines(
+      '// AI 流式：逐块 onDelta 回调，结束返回 content+usage 用量。',
+      '// Playground 经宿主代理整包返回再逐帧回调；真实 APP 是真流式。',
+      '// 用量汇总在 Console「AI」页（按 project/profile/模型统计）。',
+      'const status = await base.ai.status();',
+      'console.log("AI 状态:", status);',
+      'if (!status.configured) {',
+      '  console.log("尚未配置模型：到 设置 → AI 模型 填写后重试。");',
+      '} else {',
+      '  let chunks = 0;',
+      '  const r = await base.ai.chatStream([',
+      '    { role: "user", content: "用一句话介绍本地应用底座。" }',
+      '  ], { onDelta: (t) => { chunks++; } });',
+      '  console.log("流式回复（", chunks, "块）:", r.content);',
+      '  console.log("模型/profile/用量:", r.model, r.profile, r.usage);',
+      '}'
     )},
     { id: 'tasks', name: '创建间隔任务并看 runs', project: 'bitable', code: lines(
       '// 任务引擎：每 2 秒触发 bitable 的 statsSnapshot 处理函数，',
@@ -375,8 +733,22 @@
       '  name: "playground-demo",',
       '  kind: "function",',
       '  schedule: { interval_secs: 2 },',
+      '  params: { function: "statsSnapshot" },',
+      '  max_retries: 2,          // 失败重试次数（指数退避）',
+      '  retry_backoff_secs: 5,   // 首次重试延迟秒数，逐次翻倍',
+      '  timeout_secs: 30         // 单次尝试超时',
+      '});',
+      'console.log("重试/超时字段:", job.max_retries, job.retry_backoff_secs, job.timeout_secs);',
+      '// cron 按时区墙钟评估（IANA 名）：建一个上海时区每天 9 点的任务再删掉',
+      'const cronJob = await base.tasks.create({',
+      '  name: "playground-cron-demo", kind: "function",',
+      '  schedule: { cron: "0 9 * * *", timezone: "Asia/Shanghai" },',
       '  params: { function: "statsSnapshot" }',
       '});',
+      'console.log("cron 任务下次运行:", new Date(cronJob.next_run_at * 1000).toLocaleString(), "时区:", cronJob.schedule.timezone);',
+      'await base.tasks.delete(cronJob.id);',
+      'await base.tasks.update(job.id, { timeout_secs: 60 });',
+      'console.log("update 后 timeout_secs:", (await base.tasks.get(job.id)).timeout_secs);',
       'console.log("已创建任务:", job.id, "下次运行:", new Date(job.next_run_at * 1000).toLocaleTimeString());',
       'await new Promise(r => setTimeout(r, 4500));',
       'const runs = await base.tasks.runs(job.id, 5);',
@@ -406,15 +778,72 @@
     }
   });
 
-  // ---- editor ----
+  // ---- editor: gutter + lightweight syntax highlight + bracket match ----
   var codeEl = document.getElementById('code');
   var gutterEl = document.getElementById('gutter');
+  var highlightEl = document.getElementById('highlight');
+  var TOKEN_RE = /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(const|let|var|await|async|function|return|if|else|for|while|new|try|catch|throw|typeof|of|in|true|false|null|undefined)\b|\b(base|console)\b|(\b\d+(?:\.\d+)?\b)/g;
+  function bracketPair(code, pos) {
+    var open = { '(': ')', '[': ']', '{': '}' };
+    var close = { ')': '(', ']': '[', '}': '{' };
+    function scan(i, dir, a, b) {
+      var depth = 0;
+      for (; i >= 0 && i < code.length; i += dir) {
+        if (code[i] === a) depth++;
+        else if (code[i] === b) { depth--; if (depth === 0) return i; }
+      }
+      return -1;
+    }
+    // bracket at cursor or just before it
+    [pos, pos - 1].forEach(function () {});
+    for (var k = 0; k < 2; k++) {
+      var i = k === 0 ? pos : pos - 1;
+      if (i < 0 || i >= code.length) continue;
+      if (open[code[i]]) {
+        var j = scan(i, 1, code[i], open[code[i]]);
+        if (j >= 0) return [i, j];
+      }
+      if (close[code[i]]) {
+        var j2 = scan(i, -1, code[i], close[code[i]]);
+        if (j2 >= 0) return [j2, i];
+      }
+    }
+    return null;
+  }
+  function renderHighlight() {
+    var code = codeEl.value;
+    var pair = bracketPair(code, codeEl.selectionStart || 0);
+    var marks = {};
+    if (pair) { marks[pair[0]] = true; marks[pair[1]] = true; }
+    var out = '', last = 0, m;
+    TOKEN_RE.lastIndex = 0;
+    function emit(text, cls, start) {
+      for (var i = 0; i < text.length; i++) {
+        var ch = esc(text[i]);
+        if (marks[start + i]) ch = '<span class="tok-match">' + ch + '</span>';
+        out += cls ? '<span class="' + cls + '">' + ch + '</span>' : ch;
+      }
+    }
+    while ((m = TOKEN_RE.exec(code)) !== null) {
+      if (m.index > last) emit(code.slice(last, m.index), '', last);
+      var cls = m[1] ? 'tok-com' : m[2] ? 'tok-str' : m[3] ? 'tok-kw'
+        : m[4] ? 'tok-base' : 'tok-num';
+      emit(m[0], cls, m.index);
+      last = m.index + m[0].length;
+      if (m[0].length === 0) TOKEN_RE.lastIndex++;
+    }
+    if (last < code.length) emit(code.slice(last), '', last);
+    highlightEl.innerHTML = out + '\n';
+    highlightEl.scrollTop = codeEl.scrollTop;
+    highlightEl.scrollLeft = codeEl.scrollLeft;
+  }
   function syncGutter() {
     var n = codeEl.value.split('\n').length;
     var out = [];
     for (var i = 1; i <= n; i++) out.push(i);
     gutterEl.textContent = out.join('\n');
     gutterEl.scrollTop = codeEl.scrollTop;
+    renderHighlight();
   }
   function setCode(code) {
     codeEl.value = code;
@@ -422,7 +851,20 @@
     codeEl.focus();
   }
   codeEl.addEventListener('input', syncGutter);
-  codeEl.addEventListener('scroll', function () { gutterEl.scrollTop = codeEl.scrollTop; });
+  codeEl.addEventListener('keyup', renderHighlight);
+  codeEl.addEventListener('click', renderHighlight);
+  codeEl.addEventListener('scroll', function () {
+    gutterEl.scrollTop = codeEl.scrollTop;
+    highlightEl.scrollTop = codeEl.scrollTop;
+    highlightEl.scrollLeft = codeEl.scrollLeft;
+  });
+  // scripts/tests may set .value directly; keep highlight in sync
+  setInterval(function () {
+    if (highlightEl.dataset.src !== codeEl.value) {
+      highlightEl.dataset.src = codeEl.value;
+      syncGutter();
+    }
+  }, 400);
   codeEl.addEventListener('keydown', function (e) {
     if (e.key === 'Tab') {
       e.preventDefault();
@@ -433,6 +875,32 @@
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       runCode();
+    }
+    if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
+      e.preventDefault();
+      document.getElementById('snippet-save').click();
+    }
+    // auto-close brackets/quotes (typing over the closer just moves past)
+    var pairs = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'", '`': '`' };
+    if (pairs[e.key] && !e.metaKey && !e.ctrlKey) {
+      var start = codeEl.selectionStart, end = codeEl.selectionEnd;
+      if (start === end && codeEl.value[start] === e.key &&
+          (e.key === ')' || e.key === ']' || e.key === '}')) {
+        e.preventDefault();
+        codeEl.selectionStart = codeEl.selectionEnd = start + 1;
+        renderHighlight();
+      } else if (start === end && codeEl.value[start] === pairs[e.key] &&
+                 (e.key === '"' || e.key === "'" || e.key === '`')) {
+        e.preventDefault();
+        codeEl.selectionStart = codeEl.selectionEnd = start + 1;
+        renderHighlight();
+      } else {
+        e.preventDefault();
+        var selected = codeEl.value.slice(start, end);
+        codeEl.setRangeText(e.key + selected + pairs[e.key], start, end, 'end');
+        codeEl.selectionStart = codeEl.selectionEnd = start + 1 + selected.length;
+        syncGutter();
+      }
     }
   });
 
@@ -453,9 +921,77 @@
     outputEl.appendChild(div);
     outputEl.scrollTop = outputEl.scrollHeight;
   }
+  function isTableData(v) {
+    return Array.isArray(v) && v.length > 0 &&
+      v.every(function (r) { return r && typeof r === 'object' && !Array.isArray(r); });
+  }
+  function cellText(v) {
+    if (v == null) return '';
+    if (typeof v === 'object') return JSON.stringify(v);
+    return String(v);
+  }
+  // Array-of-objects -> table (toggle to JSON); anything else -> text.
+  function printValue(cls, prefix, value) {
+    if (!isTableData(value)) { print(cls, prefix + fmt(value)); return; }
+    var cols = [];
+    value.forEach(function (row) {
+      Object.keys(row).forEach(function (k) {
+        if (cols.indexOf(k) < 0) cols.push(k);
+      });
+    });
+    var wrap = document.createElement('div');
+    wrap.className = cls + ' table-block';
+    var head = document.createElement('div');
+    head.textContent = prefix + '（' + value.length + ' 行 × ' + cols.length + ' 列）';
+    var toggle = document.createElement('button');
+    toggle.className = 'view-toggle';
+    toggle.textContent = '切 JSON';
+    var table = document.createElement('table');
+    table.className = 'result';
+    table.innerHTML = '<tr>' + cols.map(function (c) {
+      return '<th>' + esc(c) + '</th>';
+    }).join('') + '</tr>' + value.map(function (row) {
+      return '<tr>' + cols.map(function (c) {
+        return '<td title="' + esc(cellText(row[c])) + '">' +
+          esc(cellText(row[c])) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+    var json = document.createElement('div');
+    json.textContent = fmt(value);
+    json.style.display = 'none';
+    toggle.onclick = function () {
+      var showJson = json.style.display === 'none';
+      json.style.display = showJson ? '' : 'none';
+      table.style.display = showJson ? 'none' : '';
+      toggle.textContent = showJson ? '切表格' : '切 JSON';
+    };
+    wrap.appendChild(head);
+    wrap.appendChild(toggle);
+    wrap.appendChild(table);
+    wrap.appendChild(json);
+    outputEl.appendChild(wrap);
+    outputEl.scrollTop = outputEl.scrollHeight;
+  }
+  function printArgs(cls, args) {
+    // leading scalar args stay inline; a trailing table renders as table
+    var last = args[args.length - 1];
+    if (args.length > 1 && isTableData(last)) {
+      var prefix = Array.prototype.slice.call(args, 0, -1)
+        .map(fmt).join(' ') + ' ';
+      printValue(cls, prefix, last);
+    } else if (args.length === 1 && isTableData(last)) {
+      printValue(cls, '', last);
+    } else {
+      print(cls, Array.prototype.map.call(args, fmt).join(' '));
+    }
+  }
   document.getElementById('clear').onclick = function () {
     outputEl.innerHTML = '';
     document.getElementById('elapsed').textContent = '';
+  };
+  document.getElementById('history-clear').onclick = function () {
+    requestHistory = [];
+    renderHistory();
   };
 
   var running = false;
@@ -469,8 +1005,8 @@
     var project = currentProject;
     print('meta', '── 运行 @ ' + project + ' ──');
     var fakeConsole = {
-      log: function () { print('log', Array.prototype.map.call(arguments, fmt).join(' ')); },
-      info: function () { print('log', Array.prototype.map.call(arguments, fmt).join(' ')); },
+      log: function () { printArgs('log', arguments); },
+      info: function () { printArgs('log', arguments); },
       warn: function () { print('err', Array.prototype.map.call(arguments, fmt).join(' ')); },
       error: function () { print('err', Array.prototype.map.call(arguments, fmt).join(' ')); }
     };
@@ -483,7 +1019,7 @@
           setTimeout(function () { reject(new Error('运行超时（90 秒）')); }, 90000);
         })
       ]);
-      if (result !== undefined) print('ret', '⇐ ' + fmt(result));
+      if (result !== undefined) printValue('ret', '⇐ ', result);
     } catch (e) {
       print('err', '✗ ' + (e && e.message ? e.message : String(e)));
     } finally {
@@ -499,19 +1035,30 @@
 
   // ---- snippets: stored in the playground sandbox KV ----
   var snippetBase = makeBase('playground');
+  var snippetNames = [];
+  var loadedSnippet = '';
   async function refreshSnippets() {
     try {
       var keys = await snippetBase.kv.keys();
-      var names = keys.filter(function (k) { return k.indexOf('snippet:') === 0; })
+      snippetNames = keys.filter(function (k) { return k.indexOf('snippet:') === 0; })
         .map(function (k) { return k.slice('snippet:'.length); }).sort();
-      var select = document.getElementById('snippet');
-      select.innerHTML = '<option value="">选择片段载入…</option>' + names.map(function (n) {
-        return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
-      }).join('');
+      renderSnippetOptions();
     } catch (e) {
       print('err', '读取片段列表失败：' + e.message);
     }
   }
+  function renderSnippetOptions() {
+    var q = document.getElementById('snippet-search').value.trim().toLowerCase();
+    var names = snippetNames.filter(function (n) {
+      return !q || n.toLowerCase().indexOf(q) >= 0;
+    });
+    var select = document.getElementById('snippet');
+    select.innerHTML = '<option value="">选择片段载入…（' + names.length +
+      '/' + snippetNames.length + '）</option>' + names.map(function (n) {
+        return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+      }).join('');
+  }
+  document.getElementById('snippet-search').addEventListener('input', renderSnippetOptions);
   document.getElementById('snippet').addEventListener('change', async function () {
     var name = this.value;
     this.value = '';
@@ -519,6 +1066,7 @@
     var code = await snippetBase.kv.get('snippet:' + name);
     if (typeof code === 'string') {
       setCode(code);
+      loadedSnippet = name;
       document.getElementById('snippet-name').value = name;
       print('meta', '已载入片段「' + name + '」。');
     }
@@ -532,10 +1080,69 @@
     }
     try {
       await snippetBase.kv.set('snippet:' + name, codeEl.value);
+      loadedSnippet = name;
       print('meta', '片段「' + name + '」已保存到 playground 沙盒 KV。');
       refreshSnippets();
     } catch (e) { print('err', '保存片段失败：' + e.message); }
   };
+  document.getElementById('snippet-rename').onclick = async function () {
+    var next = document.getElementById('snippet-name').value.trim();
+    if (!loadedSnippet) {
+      print('err', '先从下拉载入要重命名的片段，再把片段名改成新名字点重命名。');
+      return;
+    }
+    if (!next || next === loadedSnippet) {
+      print('err', '把片段名改成新名字后再点重命名。');
+      return;
+    }
+    try {
+      var code = await snippetBase.kv.get('snippet:' + loadedSnippet);
+      if (typeof code !== 'string') throw new Error('原片段不存在');
+      await snippetBase.kv.set('snippet:' + next, code);
+      await snippetBase.kv.delete('snippet:' + loadedSnippet);
+      print('meta', '片段已重命名：「' + loadedSnippet + '」→「' + next + '」。');
+      loadedSnippet = next;
+      refreshSnippets();
+    } catch (e) { print('err', '重命名失败：' + e.message); }
+  };
+  document.getElementById('snippet-export').onclick = async function () {
+    try {
+      var all = {};
+      for (var i = 0; i < snippetNames.length; i++) {
+        all[snippetNames[i]] = await snippetBase.kv.get('snippet:' + snippetNames[i]);
+      }
+      var blob = new Blob([JSON.stringify(
+        { app: 'jmspace-playground-snippets', version: 1, snippets: all }, null, 2)],
+        { type: 'application/json' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'jmspace-snippets.json';
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+      print('meta', '已导出 ' + snippetNames.length + ' 个片段为 jmspace-snippets.json。');
+    } catch (e) { print('err', '导出失败：' + e.message); }
+  };
+  document.getElementById('snippet-import-btn').onclick = function () {
+    document.getElementById('snippet-import').click();
+  };
+  document.getElementById('snippet-import').addEventListener('change', async function () {
+    var file = this.files && this.files[0];
+    this.value = '';
+    if (!file) return;
+    try {
+      var parsed = JSON.parse(await file.text());
+      var map = parsed.snippets || parsed;
+      var names = Object.keys(map).filter(function (n) {
+        return typeof map[n] === 'string';
+      });
+      if (!names.length) throw new Error('文件里没有可导入的片段');
+      for (var i = 0; i < names.length; i++) {
+        await snippetBase.kv.set('snippet:' + names[i], map[names[i]]);
+      }
+      print('meta', '已导入 ' + names.length + ' 个片段：' + names.join('、'));
+      refreshSnippets();
+    } catch (e) { print('err', '导入失败：' + e.message); }
+  });
   document.getElementById('snippet-delete').onclick = async function () {
     var name = document.getElementById('snippet-name').value.trim();
     if (!name) {

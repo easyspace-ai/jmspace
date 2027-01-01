@@ -4,6 +4,7 @@
 // (the app token injected into the page, or the master token).
 //
 //   GET  /fn/stats              -> per-base table/record counts
+//   GET  /fn/whoami             -> current end user (base.user)
 //   schedule statsSnapshot      -> hourly (manifest `schedules`):
 //                                  same counts, snapshotted to
 //                                  KV `stats:latest` by the task
@@ -16,30 +17,16 @@
 // app's own project and re-checked against manifest permissions
 // (data.collections here).
 
-function computeStats() {
-  const bases = base.collection("bases").list();
-  const items = bases.map((b) => ({
-    id: b.id,
-    title: b.title,
-    tables: (b.tables || []).map((t) => ({
-      id: t.id,
-      name: t.name,
-      records: (t.records || []).length,
-    })),
-    recordCount: (b.tables || []).reduce(
-      (acc, t) => acc + (t.records || []).length,
-      0
-    ),
-  }));
-  return {
-    bases: items.length,
-    tables: items.reduce((acc, b) => acc + b.tables.length, 0),
-    records: items.reduce((acc, b) => acc + b.recordCount, 0),
-    items,
-  };
-}
+// Shared logic lives in functions/lib/ (relative import; the
+// daemon loader confines it to this app's functions/ dir).
+import { computeStats } from "./lib/stats-lib.js";
 
 base.route("GET", "/stats", (req) => computeStats());
+
+// base.user is the logged-in end user {id, email, role} when the
+// project has require_auth on (or a session was presented), else
+// null. Per-user authorization inside functions checks this.
+base.route("GET", "/whoami", (req) => ({ user: base.user }));
 
 // Task-engine handler: manifest declares `stats-snapshot`
 // (interval 3600s) pointing here. Runs in the same sandbox;

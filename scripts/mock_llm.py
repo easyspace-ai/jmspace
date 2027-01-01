@@ -15,7 +15,8 @@ Then point the daemon at it:
 """
 import json
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LAST = {}
 
@@ -144,7 +145,15 @@ def reply_for(system: str, user: str) -> str:
         if "原应用" in user or "修订" in system:
             return crm_app_json(CRM_HTML_V2)
         return crm_app_json(CRM_HTML_V1)
-    if "指令解析器" in system:
+    if "指令规划器" in system or "指令解析器" in system:
+        if "不存在的输入框" in user:
+            # Two-step plan whose first step fails until the page
+            # gains #late-input; verifies stop-and-retry.
+            return ('{"steps":[{"tool":"fill","selector":"#late-input","value":"重试成功"},'
+                    '{"tool":"extract_table"}]}')
+        if "存入多维表格" in user or "存到多维表格" in user:
+            return ('{"steps":[{"tool":"extract_table"},'
+                    '{"tool":"save_to_bitable","from_previous":true}]}')
         if "价格表" in user or "抓下来" in user:
             return '{"tool":"extract_table"}'
         if "登录按钮" in user:
@@ -226,16 +235,60 @@ class Handler(BaseHTTPRequestHandler):
                        if m.get("role") == "system"), "")
         user = next((m.get("content", "") for m in reversed(messages)
                      if m.get("role") == "user"), "")
+        reply = reply_for(system, user)
+        if "流式错误" in user:
+            reply = "这是一段足够长的流式回复用来在中途注入错误事件继续输出更多内容"
+        usage = {
+            "prompt_tokens": max(1, (len(system) + len(user)) // 4),
+            "completion_tokens": max(1, len(reply) // 4),
+            "total_tokens": max(1, (len(system) + len(user)) // 4) + max(1, len(reply) // 4),
+        }
+        if payload.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            LAST["stream"] = True
+            LAST["stream_cancelled"] = False
+            slow = "慢速流" in user
+            chunks = [reply[i:i + 6] for i in range(0, len(reply), 6)] or [reply]
+            if slow:
+                chunks = [f"chunk-{i} " for i in range(40)]
+            try:
+                for i, chunk in enumerate(chunks):
+                    if "流式错误" in user and i == 2:
+                        err = {"error": {"message": "mock 中途流式错误"}}
+                        self.wfile.write(f"data: {json.dumps(err, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                        return
+                    frame = {"id": "chatcmpl-mock", "object": "chat.completion.chunk",
+                             "model": payload.get("model", "mock"),
+                             "choices": [{"index": 0, "delta": {"content": chunk},
+                                          "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.25 if slow else 0.02)
+                if (payload.get("stream_options") or {}).get("include_usage"):
+                    frame = {"id": "chatcmpl-mock", "object": "chat.completion.chunk",
+                             "model": payload.get("model", "mock"), "choices": [],
+                             "usage": usage}
+                    self.wfile.write(f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                LAST["stream_cancelled"] = True
+            return
+        LAST["stream"] = False
         body = json.dumps({
             "id": "chatcmpl-mock",
             "object": "chat.completion",
             "model": payload.get("model", "mock"),
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant",
-                            "content": reply_for(system, user)},
+                "message": {"role": "assistant", "content": reply},
                 "finish_reason": "stop",
             }],
+            "usage": usage,
         }, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -247,4 +300,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 11499
     print(f"mock llm on http://127.0.0.1:{port}/v1", flush=True)
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

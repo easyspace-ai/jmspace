@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>习惯打卡</title>
+<style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#101828}
+.wrap{max-width:860px;margin:0 auto;padding:32px 20px}h1{font-size:22px}input,button{padding:9px 12px;border:1px solid #d0d5dd;border-radius:9px;font-size:14px}
+button{background:#9334e6;color:#fff;border:0;cursor:pointer}.row{display:flex;gap:8px;margin:16px 0}
+.card{background:#fff;border:1px solid #e4e7ec;border-radius:12px;padding:14px 16px;margin-bottom:10px;display:flex;gap:12px;align-items:center}
+.muted{color:#667085;font-size:13px}.done{background:#ecfdf3;color:#027a48}.del{background:#fef3f2;color:#b42318}</style></head><body><div class="wrap">
+<h1>✅ 习惯打卡</h1><p class="muted">商店精选模板 · 数据存于本 APP 自己的项目</p>
+<div class="row"><input id="name" placeholder="新习惯，如：晨跑"><button id="add">新增习惯</button></div>
+<div id="list">加载中…</div></div>
+<script>
+var app=window.__JM_APP__,H={authorization:'Bearer '+app.token,'content-type':'application/json'};
+var base='/api/projects/'+app.project+'/collections/habits';
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function today(){return new Date().toISOString().slice(0,10)}
+function streak(days){var s=0,d=new Date();if(days.indexOf(today())<0)d.setDate(d.getDate()-1);
+while(days.indexOf(d.toISOString().slice(0,10))>=0){s++;d.setDate(d.getDate()-1)}return s}
+async function load(){var r=await fetch(base,{headers:H});var j=await r.json();var docs=j.documents||[];
+document.getElementById('list').innerHTML=docs.length?docs.map(function(d){var days=d.days||[];
+var done=days.indexOf(today())>=0;
+return '<div class="card"><b>'+esc(d.name)+'</b><span class="muted">连续 '+streak(days)+' 天 · 累计 '+days.length+' 天</span>'+
+'<button data-check="'+esc(d.id)+'" class="'+(done?'done':'')+'" style="margin-left:auto">'+(done?'今日已打卡':'打卡')+'</button>'+
+'<button class="del" data-del="'+esc(d.id)+'">删除</button></div>'}).join(''):'<p class="muted">暂无习惯，新增第一个吧。</p>';
+document.querySelectorAll('[data-check]').forEach(function(b){b.onclick=async function(){
+var d=docs.find(function(x){return x.id===b.dataset.check});var days=(d.days||[]).slice();
+if(days.indexOf(today())<0)days.push(today());
+await fetch(base+'/'+encodeURIComponent(d.id),{method:'PUT',headers:H,
+body:JSON.stringify({id:d.id,name:d.name,days:days})});load();}});
+document.querySelectorAll('[data-del]').forEach(function(b){b.onclick=async function(){
+await fetch(base+'/'+encodeURIComponent(b.dataset.del),{method:'DELETE',headers:H});load();}});}
+document.getElementById('add').onclick=async function(){var n=document.getElementById('name').value.trim();
+if(!n)return;await fetch(base,{method:'POST',headers:H,body:JSON.stringify({id:'h'+Date.now(),name:n,days:[]})});
+document.getElementById('name').value='';load();};
+load().catch(function(e){document.getElementById('list').textContent='加载失败：'+e});
+</script></body></html>

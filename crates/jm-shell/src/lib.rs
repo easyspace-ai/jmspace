@@ -23,7 +23,9 @@ use cef::*;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod agent;
+mod browsing;
 mod daemon;
+mod downloads;
 #[cfg(target_os = "macos")]
 mod mac;
 
@@ -57,6 +59,9 @@ pub struct Shell {
     pub content_panel: Option<Panel>,
     pub window: Option<Window>,
     pub sidebar_visible: bool,
+    pub chrome_rows: u32,
+    pub find_open: bool,
+    pub find_text: String,
     pub browser_count: usize,
     pub closing: bool,
 }
@@ -72,6 +77,9 @@ impl Shell {
             content_panel: None,
             window: None,
             sidebar_visible: false,
+            chrome_rows: 0,
+            find_open: false,
+            find_text: String::new(),
             browser_count: 0,
             closing: false,
         }
@@ -184,6 +192,15 @@ pub fn activate_tab(id: u64) {
     }
     refresh_visibility();
     push_state();
+    // Find bar follows the tab: re-run the search so the count
+    // belongs to the newly active page.
+    let (find_open, find_text) = {
+        let sh = lock();
+        (sh.find_open, sh.find_text.clone())
+    };
+    if find_open && !find_text.is_empty() {
+        find_in_active(&find_text, true, false);
+    }
 }
 
 pub fn close_tab(id: u64) {
@@ -328,10 +345,15 @@ pub fn push_state() {
                 })
             })
             .collect();
+        let active_url = sh.active_tab().map(|t| t.url.clone()).unwrap_or_default();
         let state = serde_json::json!({
             "tabs": tabs,
             "active_id": sh.active_id,
             "sidebar_visible": sh.sidebar_visible,
+            "active_bookmarked": browsing::is_bookmarked(&active_url),
+            "active_recordable": browsing::recordable(&active_url),
+            "zoom_percent": browsing::zoom_percent(&active_url),
+            "downloads_active": downloads::active_count(),
         });
         (state.to_string(), sh.chrome_view.clone())
     };
@@ -362,6 +384,7 @@ pub fn push_launcher_state_msg(message: Option<String>) {
     let apps = daemon::fetch_registry(&origin);
     let payload = serde_json::json!({
         "daemon": daemon::status(),
+        "health": daemon::health_json(),
         "apps": apps,
         "message": message,
         "settings": daemon::settings_json(),
@@ -456,7 +479,11 @@ pub fn push_playground_state(project: &str, message: Option<String>) {
         .collect();
     let (permissions, is_app, error) = match daemon::playground_token(project, false) {
         Ok((_, perms, is_app)) => (perms, is_app, None),
-        Err(e) => (Vec::new(), project != jm_contracts::PLAYGROUND_PROJECT, Some(e)),
+        Err(e) => (
+            Vec::new(),
+            project != jm_contracts::PLAYGROUND_PROJECT,
+            Some(e),
+        ),
     };
     let payload = serde_json::json!({
         "daemon": daemon::status(),
@@ -472,21 +499,311 @@ pub fn push_playground_state(project: &str, message: Option<String>) {
     push_to_tabs("base://playground", &script);
 }
 
+/// Push history snapshot into history tabs.
+pub fn push_history_state(message: Option<String>) {
+    if tabs_with_url("base://history").is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "history": browsing::history(),
+        "message": message,
+    });
+    let script = format!("window.__baseHistoryOnState && window.__baseHistoryOnState({payload});");
+    push_to_tabs("base://history", &script);
+}
+
+/// Push bookmarks snapshot into bookmarks tabs.
+pub fn push_bookmarks_state(message: Option<String>) {
+    if tabs_with_url("base://bookmarks").is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "bookmarks": browsing::bookmarks(),
+        "message": message,
+    });
+    let script =
+        format!("window.__baseBookmarksOnState && window.__baseBookmarksOnState({payload});");
+    push_to_tabs("base://bookmarks", &script);
+}
+
+/// Push downloads snapshot into downloads tabs.
+pub fn push_downloads_state(message: Option<String>) {
+    if tabs_with_url("base://downloads").is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "downloads": downloads::records(),
+        "download_dir": downloads::download_dir().to_string_lossy(),
+        "message": message,
+    });
+    let script =
+        format!("window.__baseDownloadsOnState && window.__baseDownloadsOnState({payload});");
+    push_to_tabs("base://downloads", &script);
+}
+
+/// Push store snapshot into store tabs: curated catalog merged
+/// with installed state (fetched host-side, master token).
+pub fn push_store_state(message: Option<String>) {
+    if tabs_with_url("base://store").is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "daemon": daemon::status(),
+        "catalog": daemon::master_get("/api/store/catalog"),
+        "message": message,
+    });
+    let script = format!("window.__baseStoreOnState && window.__baseStoreOnState({payload});");
+    push_to_tabs("base://store", &script);
+}
+
+/// Push a find result (count + active ordinal) into the chrome
+/// find bar.
+fn push_find_result(count: i32, ordinal: i32) {
+    let payload = serde_json::json!({ "count": count, "ordinal": ordinal });
+    let chrome = lock().chrome_view.clone();
+    if let Some(frame) = chrome
+        .and_then(|v| v.browser())
+        .and_then(|b| b.main_frame())
+    {
+        let script = format!("window.__baseShellOnFind && window.__baseShellOnFind({payload});");
+        frame.execute_java_script(
+            Some(&CefString::from(script.as_str())),
+            Some(&CefString::from("base://shell")),
+            0,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Find in page + zoom
+// ---------------------------------------------------------------------------
+
+/// Chrome zoom steps (percent). CEF zoom level is logarithmic:
+/// factor = 1.2^level, so level = ln(percent/100) / ln(1.2).
+const ZOOM_STEPS: [u32; 17] = [
+    25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
+];
+
+fn zoom_level_for_percent(percent: u32) -> f64 {
+    (percent as f64 / 100.0).ln() / 1.2f64.ln()
+}
+
+fn next_zoom_percent(current: u32, action: &str) -> u32 {
+    match action {
+        "in" => ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&p| p > current)
+            .unwrap_or(500),
+        "out" => ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < current)
+            .unwrap_or(25),
+        _ => 100,
+    }
+}
+
+fn apply_zoom(browser: &Browser, percent: u32) {
+    if let Some(host) = browser.host() {
+        host.set_zoom_level(zoom_level_for_percent(percent));
+    }
+}
+
+fn zoom_active(action: &str) {
+    let (url, browser) = {
+        let sh = lock();
+        match sh.active_tab() {
+            Some(t) => (t.url.clone(), t.view.browser()),
+            None => return,
+        }
+    };
+    // Zoom applies to web pages and APP origins; shell pages
+    // (base://) keep 100% so the UI never scales itself away.
+    if browsing::host_of(&url).is_none() {
+        return;
+    }
+    let percent = next_zoom_percent(browsing::zoom_percent(&url), action);
+    browsing::set_zoom_percent(&url, percent);
+    if let Some(browser) = browser {
+        apply_zoom(&browser, percent);
+    }
+    push_state();
+}
+
+fn find_in_active(text: &str, forward: bool, find_next: bool) {
+    {
+        let mut sh = lock();
+        sh.find_text = text.to_string();
+    }
+    let Some(browser) = active_browser() else {
+        return;
+    };
+    let Some(host) = browser.host() else { return };
+    if text.is_empty() {
+        host.stop_finding(1);
+        push_find_result(0, 0);
+        return;
+    }
+    host.find(
+        Some(&CefString::from(text)),
+        forward as i32,
+        0,
+        find_next as i32,
+    );
+    if !find_next {
+        // A new CEF search only counts/highlights matches
+        // (ordinal stays 0); a follow-up find_next activates
+        // the first match, like Chrome selecting it on typing.
+        host.find(Some(&CefString::from(text)), forward as i32, 0, 1);
+    }
+}
+
+fn stop_find() {
+    if let Some(host) = active_browser().and_then(|b| b.host()) {
+        host.stop_finding(1);
+    }
+}
+
+fn set_find_open(open: bool) {
+    let chrome = {
+        let mut sh = lock();
+        if sh.find_open == open {
+            return;
+        }
+        sh.find_open = open;
+        sh.chrome_view.clone()
+    };
+    if let Some(view) = chrome {
+        View::from(&view).invalidate_layout();
+    }
+    layout_views();
+}
+
+/// Ctrl/Cmd+F: open the find bar in chrome and focus its input
+/// (chrome then reports FindBar{open:true} for the height).
+fn open_find_bar() {
+    set_find_open(true);
+    let chrome = lock().chrome_view.clone();
+    if let Some(frame) = chrome
+        .and_then(|v| v.browser())
+        .and_then(|b| b.main_frame())
+    {
+        frame.execute_java_script(
+            Some(&CefString::from(
+                "window.__baseShellOpenFind && window.__baseShellOpenFind();",
+            )),
+            Some(&CefString::from("base://shell")),
+            0,
+        );
+    }
+}
+
+/// Reply to a chrome Suggest command.
+fn push_suggestions(query: &str) {
+    let payload = serde_json::json!({
+        "query": query,
+        "items": browsing::suggest(query, 8),
+    });
+    let chrome = lock().chrome_view.clone();
+    if let Some(frame) = chrome
+        .and_then(|v| v.browser())
+        .and_then(|b| b.main_frame())
+    {
+        let script =
+            format!("window.__baseShellOnSuggest && window.__baseShellOnSuggest({payload});");
+        frame.execute_java_script(
+            Some(&CefString::from(script.as_str())),
+            Some(&CefString::from("base://shell")),
+            0,
+        );
+    }
+}
+
+fn set_chrome_expanded(expanded: bool, rows: u32) {
+    let rows = if expanded { rows.clamp(1, 8) } else { 0 };
+    let chrome = {
+        let mut sh = lock();
+        if sh.chrome_rows == rows {
+            return;
+        }
+        sh.chrome_rows = rows;
+        sh.chrome_view.clone()
+    };
+    // Preferred size changed; invalidate so the box layout
+    // re-queries the delegate instead of keeping 88px.
+    if let Some(view) = chrome {
+        View::from(&view).invalidate_layout();
+    }
+    layout_views();
+}
+
 /// Bridge commands are defined in jm-contracts (shared protocol).
 type Command = jm_contracts::BridgeCommand;
 
+/// Where a bridge command came from. History/bookmark data is
+/// only exposed to the chrome view and their own pages; other
+/// base:// pages (and, already, web pages) cannot read it.
+#[derive(Clone, Debug, PartialEq)]
+enum CmdSource {
+    Chrome,
+    Sidebar,
+    TabUrl(String),
+    Internal,
+}
+
+fn authorize(cmd: &Command, source: &CmdSource) -> bool {
+    use jm_contracts::BridgeCommand::*;
+    match cmd {
+        Suggest { .. } | ToggleBookmark | ChromeExpanded { .. } => {
+            matches!(source, CmdSource::Chrome | CmdSource::Internal)
+        }
+        RefreshStore | StoreInstall { .. } => {
+            matches!(source, CmdSource::TabUrl(u) if u.starts_with("base://store"))
+        }
+        RefreshHistory | DeleteHistory { .. } | ClearHistory => {
+            matches!(source, CmdSource::TabUrl(u) if u.starts_with("base://history"))
+        }
+        RefreshBookmarks | AddBookmark { .. } | UpdateBookmark { .. } | DeleteBookmark { .. } => {
+            matches!(source, CmdSource::TabUrl(u) if u.starts_with("base://bookmarks"))
+        }
+        FindInPage { .. } | StopFind | FindBar { .. } | Zoom { .. } => {
+            matches!(source, CmdSource::Chrome | CmdSource::Internal)
+        }
+        RefreshDownloads
+        | CancelDownload { .. }
+        | OpenDownload { .. }
+        | RevealDownload { .. }
+        | DeleteDownload { .. }
+        | ClearDownloads => {
+            matches!(source, CmdSource::TabUrl(u) if u.starts_with("base://downloads"))
+        }
+        _ => true,
+    }
+}
+
 wrap_task! {
     struct CommandTask {
-        cmd: Arc<Mutex<Option<Command>>>,
+        cmd: Arc<Mutex<Option<(Command, CmdSource)>>>,
     }
 
     impl Task {
         fn execute(&self) {
-            if let Some(cmd) = self.cmd.lock().expect("cmd mutex").take() {
-                handle_command(cmd);
+            if let Some((cmd, source)) = self.cmd.lock().expect("cmd mutex").take() {
+                if authorize(&cmd, &source) {
+                    handle_command(cmd);
+                } else {
+                    eprintln!("[bridge] command rejected for source {source:?}");
+                }
             }
         }
     }
+}
+
+fn post_command(cmd: Command, source: CmdSource) {
+    let mut task = CommandTask::new(Arc::new(Mutex::new(Some((cmd, source)))));
+    post_task(ThreadId::UI, Some(&mut task));
 }
 
 fn handle_command(cmd: Command) {
@@ -496,6 +813,10 @@ fn handle_command(cmd: Command) {
             push_launcher_state();
             push_settings_state(None);
             push_playground_state(jm_contracts::PLAYGROUND_PROJECT, None);
+            push_history_state(None);
+            push_bookmarks_state(None);
+            push_downloads_state(None);
+            push_store_state(None);
         }
         Command::Navigate { input } => navigate_active(&input),
         Command::Back => {
@@ -521,6 +842,7 @@ fn handle_command(cmd: Command) {
         Command::ToggleSidebar => toggle_sidebar(),
         Command::AgentTool { call } => agent::run(call),
         Command::AgentInstruction { text } => agent::run_instruction(&text),
+        Command::AgentPlanRun { steps, resume_from } => agent::run_plan(steps, resume_from),
         Command::AgentCreateApp {
             prompt,
             revise_app_id,
@@ -613,7 +935,127 @@ fn handle_command(cmd: Command) {
             method,
             path,
             body,
-        } => playground_request(id, project, method, path, body),
+            user_session,
+        } => playground_request(id, project, method, path, body, user_session),
+        Command::PlaygroundSubscribe {
+            id,
+            project,
+            collections,
+            user_session,
+        } => playground_subscribe(id, project, collections, user_session),
+        Command::PlaygroundUnsubscribe { id } => playground_unsubscribe(id),
+        Command::Suggest { query } => push_suggestions(&query),
+        Command::ChromeExpanded { expanded, rows } => set_chrome_expanded(expanded, rows),
+        Command::ToggleBookmark => {
+            let (url, title) = {
+                let sh = lock();
+                match sh.active_tab() {
+                    Some(t) => (t.url.clone(), t.title.clone()),
+                    None => (String::new(), String::new()),
+                }
+            };
+            browsing::toggle_bookmark(&url, &title);
+            push_state();
+            push_bookmarks_state(None);
+        }
+        Command::RefreshStore => push_store_state(None),
+        Command::StoreInstall {
+            kind,
+            id,
+            url,
+            repo,
+        } => {
+            app_admin_action(
+                "/api/store/install".to_string(),
+                serde_json::json!({
+                    "kind": kind, "id": id, "url": url, "repo": repo,
+                }),
+                "已安装，请批准权限后启用（商店页或启动器）。".to_string(),
+            );
+        }
+        Command::RefreshHistory => push_history_state(None),
+        Command::DeleteHistory { url } => {
+            browsing::delete_history(&url);
+            push_history_state(Some("已删除该条历史记录。".to_string()));
+        }
+        Command::ClearHistory => {
+            browsing::clear_history();
+            push_history_state(Some("浏览历史已清空。书签不受影响。".to_string()));
+        }
+        Command::RefreshBookmarks => push_bookmarks_state(None),
+        Command::AddBookmark { url, title, folder } => {
+            let msg = match browsing::add_bookmark(&url, &title, &folder) {
+                Ok(()) => "书签已添加。".to_string(),
+                Err(e) => format!("添加失败：{e}"),
+            };
+            push_bookmarks_state(Some(msg));
+            push_state();
+        }
+        Command::UpdateBookmark {
+            id,
+            title,
+            url,
+            folder,
+        } => {
+            let msg = match browsing::update_bookmark(&id, &title, &url, &folder) {
+                Ok(()) => "书签已更新。".to_string(),
+                Err(e) => format!("更新失败：{e}"),
+            };
+            push_bookmarks_state(Some(msg));
+            push_state();
+        }
+        Command::DeleteBookmark { id } => {
+            browsing::delete_bookmark(&id);
+            push_bookmarks_state(Some("书签已删除。".to_string()));
+            push_state();
+        }
+        Command::FindInPage {
+            text,
+            forward,
+            find_next,
+        } => find_in_active(&text, forward, find_next),
+        Command::StopFind => stop_find(),
+        Command::FindBar { open } => set_find_open(open),
+        Command::Zoom { action } => zoom_active(&action),
+        Command::RefreshDownloads => push_downloads_state(None),
+        Command::CancelDownload { id } => {
+            let msg = if downloads::cancel(id) {
+                "正在取消下载…".to_string()
+            } else {
+                "该下载已不在进行中。".to_string()
+            };
+            push_downloads_state(Some(msg));
+        }
+        Command::OpenDownload { id } => {
+            let msg = match downloads::record_path(id) {
+                Some(path) => match downloads::open_path(&path) {
+                    Ok(()) => "已用默认应用打开。".to_string(),
+                    Err(e) => e,
+                },
+                None => "下载记录不存在。".to_string(),
+            };
+            push_downloads_state(Some(msg));
+        }
+        Command::RevealDownload { id } => {
+            let msg = match downloads::record_path(id) {
+                Some(path) => match downloads::reveal_path(&path) {
+                    Ok(()) => "已在文件管理器中显示。".to_string(),
+                    Err(e) => e,
+                },
+                None => "下载记录不存在。".to_string(),
+            };
+            push_downloads_state(Some(msg));
+        }
+        Command::DeleteDownload { id } => {
+            downloads::delete_record(id);
+            push_downloads_state(Some("记录已删除，文件仍在下载目录。".to_string()));
+        }
+        Command::ClearDownloads => {
+            downloads::clear_finished();
+            push_downloads_state(Some(
+                "已清除完成/失败的下载记录，文件不受影响。".to_string(),
+            ));
+        }
         Command::UninstallApp { app, delete_data } => {
             app_admin_action(
                 format!("/api/apps/{app}/uninstall"),
@@ -639,7 +1081,8 @@ wrap_task! {
             push_launcher_state_msg(message.clone());
             // Settings shows the same apps/AI state; keep it fresh
             // after install/approve/uninstall/save-config actions.
-            push_settings_state(message);
+            push_settings_state(message.clone());
+            push_store_state(message);
         }
     }
 }
@@ -790,6 +1233,7 @@ fn playground_request(
     method: String,
     path: String,
     body: Option<serde_json::Value>,
+    user_session: Option<String>,
 ) {
     std::thread::spawn(move || {
         let reply = |status: u16, content_type: &str, body: Vec<u8>| {
@@ -815,26 +1259,23 @@ fn playground_request(
             reply(
                 status,
                 "application/json",
-                serde_json::json!({ "error": message }).to_string().into_bytes(),
+                serde_json::json!({ "error": message })
+                    .to_string()
+                    .into_bytes(),
             );
         };
         if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
             fail(400, "Playground 只支持 GET/POST/PUT/DELETE");
             return;
         }
-        if !jm_contracts::valid_project_id(&project)
-            || !playground_path_allowed(&project, &path)
-        {
+        if !jm_contracts::valid_project_id(&project) || !playground_path_allowed(&project, &path) {
             fail(
                 403,
                 "Playground 只能访问当前所选 project 的 API（/api/projects/<project>/…、/api/ai/…、/health）",
             );
             return;
         }
-        let body_text = body
-            .as_ref()
-            .map(|b| b.to_string())
-            .unwrap_or_default();
+        let body_text = body.as_ref().map(|b| b.to_string()).unwrap_or_default();
         let timeout = if path.starts_with("/api/ai/chat") {
             70
         } else if path.ends_with("/run") {
@@ -859,6 +1300,7 @@ fn playground_request(
                 &token,
                 &body_text,
                 timeout,
+                user_session.as_deref(),
             ) {
                 Some((401, _, _)) if attempt == 0 => continue,
                 Some((status, content_type, resp_body)) => {
@@ -871,6 +1313,128 @@ fn playground_request(
                 }
             }
         }
+    });
+}
+
+/// Live Playground realtime subscriptions: id -> stop flag.
+fn playground_subs()
+-> &'static Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>> {
+    static SUBS: OnceLock<
+        Mutex<std::collections::HashMap<u64, Arc<std::sync::atomic::AtomicBool>>>,
+    > = OnceLock::new();
+    SUBS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn playground_unsubscribe(id: u64) {
+    if let Some(stop) = playground_subs()
+        .lock()
+        .expect("playground subs")
+        .remove(&id)
+    {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Host-side SSE relay for Playground `base.realtime.subscribe`:
+/// the capability token stays in this process; frames are pushed
+/// to the page as JSON. Reconnects with Last-Event-ID replay
+/// (daemon drops slow consumers; replay/resync covers the gap)
+/// until the page unsubscribes. Auth failures surface as an
+/// `error` frame and stop the loop.
+fn playground_subscribe(
+    id: u64,
+    project: String,
+    collections: Option<Vec<String>>,
+    user_session: Option<String>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = Arc::new(AtomicBool::new(false));
+    playground_subs()
+        .lock()
+        .expect("playground subs")
+        .insert(id, stop.clone());
+    std::thread::spawn(move || {
+        let push = |event: &str, data: serde_json::Value| {
+            let payload = serde_json::json!({ "id": id, "event": event, "data": data });
+            post_script(
+                "base://playground",
+                format!(
+                    "window.__basePlaygroundOnEvent && window.__basePlaygroundOnEvent({payload});"
+                ),
+            );
+        };
+        if !jm_contracts::valid_project_id(&project) {
+            push(
+                "error",
+                serde_json::json!({ "error": "invalid project id" }),
+            );
+            playground_unsubscribe(id);
+            return;
+        }
+        let mut path = format!("/api/projects/{project}/realtime");
+        if let Some(cols) = &collections {
+            let cols: Vec<&str> = cols
+                .iter()
+                .map(|c| c.trim())
+                .filter(|c| jm_contracts::valid_project_id(c))
+                .collect();
+            if !cols.is_empty() {
+                path = format!("{path}?collections={}", cols.join(","));
+            }
+        }
+        let mut last_id: Option<u64> = None;
+        let mut backoff_ms = 500u64;
+        while !stop.load(Ordering::Relaxed) {
+            let (token, _, _) = match daemon::playground_token(&project, false) {
+                Ok(t) => t,
+                Err(e) => {
+                    push("error", serde_json::json!({ "error": e }));
+                    break;
+                }
+            };
+            let mut on_frame = |event: &str, data: &str| {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+                push(event, parsed);
+            };
+            match daemon::stream_sse(
+                &daemon::origin(),
+                &path,
+                &token,
+                user_session.as_deref(),
+                last_id,
+                &stop,
+                &mut on_frame,
+            ) {
+                Ok(seen) => {
+                    last_id = seen.or(last_id);
+                    backoff_ms = 500;
+                }
+                Err(e) => {
+                    if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                        // Token may have rotated (approval change):
+                        // refresh once, then give up loudly.
+                        if daemon::playground_token(&project, true).is_err() {
+                            push("error", serde_json::json!({ "error": e }));
+                            break;
+                        }
+                        if backoff_ms > 500 {
+                            push("error", serde_json::json!({ "error": e }));
+                            break;
+                        }
+                    }
+                }
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(10_000);
+        }
+        playground_subs()
+            .lock()
+            .expect("playground subs")
+            .remove(&id);
     });
 }
 
@@ -899,6 +1463,105 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(ShellKeyboardHandler::new(self.role))
         }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(ShellDownloadHandler::new(self.role))
+        }
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(ShellFindHandler::new(self.role))
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct ShellDownloadHandler {
+        role: Role,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> i32 {
+            // Only content tabs download; chrome/sidebar never do.
+            matches!(self.role, Role::Tab(_)) as i32
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> i32 {
+            let (Some(item), Some(callback)) = (download_item, callback) else {
+                return 0;
+            };
+            let name = suggested_name
+                .map(|n| n.to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| CefString::from(&item.suggested_file_name()).to_string());
+            let url = CefString::from(&item.url()).to_string();
+            let (_id, path) = downloads::begin(item.id(), &name, &url);
+            // No save dialog: straight into the download dir,
+            // progress tracked on the downloads page + badge.
+            callback.cont(Some(&CefString::from(path.to_string_lossy().as_ref())), 0);
+            push_downloads_state(None);
+            push_state();
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let Some(item) = download_item else { return };
+            let full_path = CefString::from(&item.full_path()).to_string();
+            let refresh = downloads::update(
+                item.id(),
+                callback.cloned(),
+                item.total_bytes(),
+                item.received_bytes(),
+                item.percent_complete(),
+                item.current_speed(),
+                item.is_complete() != 0,
+                item.is_canceled() != 0,
+                item.is_interrupted() != 0,
+                &full_path,
+            );
+            if refresh {
+                push_downloads_state(None);
+                push_state();
+            }
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct ShellFindHandler {
+        role: Role,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: i32,
+            count: i32,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: i32,
+            _final_update: i32,
+        ) {
+            // Only the active tab's results drive the find bar.
+            if let Role::Tab(id) = self.role {
+                if lock().active_id == Some(id) {
+                    push_find_result(count, active_match_ordinal);
+                }
+            }
+        }
     }
 }
 
@@ -911,11 +1574,18 @@ wrap_display_handler! {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let Role::Tab(id) = self.role {
                 let title = title.map(|t| t.to_string()).unwrap_or_default();
-                {
+                let url = {
                     let mut sh = lock();
-                    if let Some(tab) = sh.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.title = title;
+                    match sh.tabs.iter_mut().find(|t| t.id == id) {
+                        Some(tab) => {
+                            tab.title = title.clone();
+                            tab.url.clone()
+                        }
+                        None => String::new(),
                     }
+                };
+                if !url.starts_with(&daemon::origin()) {
+                    browsing::update_title(&url, &title);
                 }
                 push_state();
             }
@@ -923,7 +1593,7 @@ wrap_display_handler! {
 
         fn on_address_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
@@ -932,10 +1602,29 @@ wrap_display_handler! {
                     return;
                 }
                 let url = url.map(|u| u.to_string()).unwrap_or_default();
-                {
+                let (prev, title) = {
                     let mut sh = lock();
-                    if let Some(tab) = sh.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.url = url;
+                    match sh.tabs.iter_mut().find(|t| t.id == id) {
+                        Some(tab) => {
+                            let prev = std::mem::replace(&mut tab.url, url.clone());
+                            (prev, tab.title.clone())
+                        }
+                        None => (String::new(), String::new()),
+                    }
+                };
+                // Record web visits only (not shell pages, APP
+                // origins, or the daemon console). Same-URL
+                // address events (reload/hash) don't recount.
+                if url != prev && !url.starts_with(&daemon::origin()) {
+                    browsing::record_visit(&url, &title);
+                }
+                // Per-site zoom memory: re-apply on navigation
+                // (Chromium also remembers per host, but the
+                // shell store is the source of truth shown in
+                // the toolbar and survives profile resets).
+                if browsing::host_of(&url).is_some() {
+                    if let Some(browser) = browser {
+                        apply_zoom(browser, browsing::zoom_percent(&url));
                     }
                 }
                 push_state();
@@ -978,8 +1667,19 @@ wrap_display_handler! {
                 // Defer: creating/closing BrowserViews inside a CEF callback
                 // re-enters CEF and can deadlock; run on the UI thread queue.
                 Ok(cmd) => {
-                    let mut task = CommandTask::new(Arc::new(Mutex::new(Some(cmd))));
-                    post_task(ThreadId::UI, Some(&mut task));
+                    let source = match self.role {
+                        Role::Chrome => CmdSource::Chrome,
+                        Role::Sidebar => CmdSource::Sidebar,
+                        Role::Tab(id) => CmdSource::TabUrl(
+                            lock()
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .map(|t| t.url.clone())
+                                .unwrap_or_default(),
+                        ),
+                    };
+                    post_command(cmd, source);
                 }
                 Err(e) => eprintln!("[bridge] bad command {json}: {e}"),
             }
@@ -1047,10 +1747,7 @@ wrap_life_span_handler! {
                 .map(|u| u.to_string())
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| LAUNCHER_URL.to_string());
-            let mut task = CommandTask::new(Arc::new(Mutex::new(Some(Command::NewTab {
-                url: Some(url),
-            }))));
-            post_task(ThreadId::UI, Some(&mut task));
+            post_command(Command::NewTab { url: Some(url) }, CmdSource::Internal);
             1
         }
 
@@ -1123,6 +1820,25 @@ wrap_keyboard_handler! {
             if sys::cef_key_event_type_t::from(event.type_) != sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN {
                 return 0;
             }
+            // Esc closes the find bar (only while it is open, so
+            // pages keep their own Esc handling otherwise).
+            if event.windows_key_code == 27 && lock().find_open {
+                post_command(Command::FindBar { open: false }, CmdSource::Internal);
+                post_command(Command::StopFind, CmdSource::Internal);
+                let chrome = lock().chrome_view.clone();
+                if let Some(frame) =
+                    chrome.and_then(|v| v.browser()).and_then(|b| b.main_frame())
+                {
+                    frame.execute_java_script(
+                        Some(&CefString::from(
+                            "window.__baseShellCloseFind && window.__baseShellCloseFind();",
+                        )),
+                        Some(&CefString::from("base://shell")),
+                        0,
+                    );
+                }
+                return 1;
+            }
             let mods = event.modifiers;
             let accel = mods & (sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0 as u32) != 0
                 || mods & (sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN.0 as u32) != 0;
@@ -1131,17 +1847,60 @@ wrap_keyboard_handler! {
             }
             match event.windows_key_code {
                 84 => {
-                    let mut task = CommandTask::new(Arc::new(Mutex::new(Some(Command::NewTab { url: None }))));
-                    post_task(ThreadId::UI, Some(&mut task));
+                    post_command(Command::NewTab { url: None }, CmdSource::Internal);
                     1
                 } // Ctrl/Cmd+T
                 87 => { // Ctrl/Cmd+W
                     if let Some(id) = lock().active_id {
-                        let mut task = CommandTask::new(Arc::new(Mutex::new(Some(
-                            Command::CloseTab { id },
-                        ))));
-                        post_task(ThreadId::UI, Some(&mut task));
+                        post_command(Command::CloseTab { id }, CmdSource::Internal);
                     }
+                    1
+                }
+                68 => { // Ctrl/Cmd+D: toggle bookmark
+                    post_command(Command::ToggleBookmark, CmdSource::Internal);
+                    1
+                }
+                72 => { // Ctrl/Cmd+H: history page
+                    post_command(
+                        Command::NewTab {
+                            url: Some("base://history".to_string()),
+                        },
+                        CmdSource::Internal,
+                    );
+                    1
+                }
+                70 => { // Ctrl/Cmd+F: find in page
+                    open_find_bar();
+                    1
+                }
+                74 => { // Ctrl/Cmd+J: downloads page
+                    post_command(
+                        Command::NewTab {
+                            url: Some("base://downloads".to_string()),
+                        },
+                        CmdSource::Internal,
+                    );
+                    1
+                }
+                187 | 107 => { // Ctrl/Cmd+= / numpad+: zoom in
+                    post_command(
+                        Command::Zoom { action: "in".to_string() },
+                        CmdSource::Internal,
+                    );
+                    1
+                }
+                189 | 109 => { // Ctrl/Cmd+-: zoom out
+                    post_command(
+                        Command::Zoom { action: "out".to_string() },
+                        CmdSource::Internal,
+                    );
+                    1
+                }
+                48 | 96 => { // Ctrl/Cmd+0: zoom reset
+                    post_command(
+                        Command::Zoom { action: "reset".to_string() },
+                        CmdSource::Internal,
+                    );
                     1
                 }
                 76 => { // Ctrl/Cmd+L: focus address bar
@@ -1176,7 +1935,19 @@ wrap_browser_view_delegate! {
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             match self.role {
-                Role::Chrome => Size { width: 1280, height: CHROME_HEIGHT },
+                Role::Chrome => {
+                    let (rows, find_open) = {
+                        let sh = lock();
+                        (sh.chrome_rows as i32, sh.find_open)
+                    };
+                    Size {
+                        width: 1280,
+                        height: CHROME_HEIGHT
+                            + rows * 38
+                            + if rows > 0 { 16 } else { 0 }
+                            + if find_open { 46 } else { 0 },
+                    }
+                }
                 Role::Sidebar => Size { width: SIDEBAR_WIDTH, height: 712 },
                 Role::Tab(_) => Size { width: 1280, height: 712 },
             }
@@ -1330,6 +2101,10 @@ fn page_for_url(url: &str) -> Option<&'static [u8]> {
         "sidebar" => Some(include_bytes!("../ui/sidebar.html")),
         "settings" => Some(include_bytes!("../ui/settings.html")),
         "playground" => Some(include_bytes!("../ui/playground.html")),
+        "history" => Some(include_bytes!("../ui/history.html")),
+        "bookmarks" => Some(include_bytes!("../ui/bookmarks.html")),
+        "downloads" => Some(include_bytes!("../ui/downloads.html")),
+        "store" => Some(include_bytes!("../ui/store.html")),
         "app" => Some(include_bytes!("../ui/app.html")),
         _ => None,
     }
@@ -1615,7 +2390,26 @@ pub fn close_all_browsers() {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64_encode, playground_path_allowed, resolve_input};
+    use super::{
+        base64_encode, next_zoom_percent, playground_path_allowed, resolve_input,
+        zoom_level_for_percent,
+    };
+
+    #[test]
+    fn zoom_steps_and_level() {
+        assert_eq!(next_zoom_percent(100, "in"), 110);
+        assert_eq!(next_zoom_percent(110, "in"), 125);
+        assert_eq!(next_zoom_percent(500, "in"), 500);
+        assert_eq!(next_zoom_percent(100, "out"), 90);
+        assert_eq!(next_zoom_percent(25, "out"), 25);
+        assert_eq!(next_zoom_percent(175, "reset"), 100);
+        assert!(zoom_level_for_percent(100).abs() < 1e-9);
+        assert!(zoom_level_for_percent(125) > 0.0);
+        assert!(zoom_level_for_percent(50) < 0.0);
+        // Round-trip: 1.2^level reproduces the percent.
+        let level = zoom_level_for_percent(150);
+        assert!((1.2f64.powf(level) * 100.0 - 150.0).abs() < 0.01);
+    }
 
     #[test]
     fn playground_proxy_path_guard() {

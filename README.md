@@ -33,6 +33,16 @@ APP）+ JS 自定义路由/函数（QuickJS 沙箱）+ 任务引擎
 （cron/间隔定时函数与爬虫任务）+ MCP 外部 AI 接入
 （提交 APP/读写数据/建任务，写操作待批准）+ 三平台打包。
 
+**文档**：[jm-daemon 文档站](docs/daemon/index.md)——
+[快速开始](docs/daemon/quickstart.md) ·
+[核心概念](docs/daemon/concepts.md) ·
+[API 参考](docs/daemon/api-reference.md) ·
+[Console 指南](docs/daemon/console.md) ·
+[部署与运维](docs/daemon/deploy-ops.md) ·
+[APP 开发指南](docs/daemon/app-dev.md) ·
+[FAQ](docs/daemon/faq.md)
+（路由覆盖与链接完整性由 `scripts/check_docs.py` 校验）。
+
 ## 安装运行（最终用户）
 
 从 CI artifact 或本地打包产物拿到对应平台的包，解压即用，
@@ -108,6 +118,26 @@ curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
 每项目一个 SQLite 文件（`<data-dir>/projects/<project>.db`），
 物理隔离。APP 侧用 `packages/sdk` 的 `createClient({project})`。
 
+jm-daemon 是独立 BaaS 项目（对照 Forkbase/Appwrite 的功能面与
+缺失项排序见 `docs/daemon-baas-roadmap.md`），浏览器外壳只是它
+的一个集成客户端。**管理后台 Console** 由 daemon 自己托管在
+`/console`：主令牌登录换 HttpOnly session（CSRF 防护、登录限速），
+含总览、数据浏览器（KV/collections/文件）、用户管理、APP
+批准/卸载、任务、备份、统一日志（请求/函数/任务/MCP/认证/备份
+事件，环形保留 `JM_LOG_MAX_ROWS` 默认 5 万条，脱敏不记令牌与
+请求体；主令牌也可 `GET /api/logs?level=&source=&project=&q=`，
+SDK 不暴露日志）、MCP 待批准/审计、AI 配置。
+**Realtime**：`GET /api/projects/<p>/realtime?collections=a,b`
+SSE 变更流（文档/KV 增删改，按 project+`data.collections`/
+`data.kv` 权限与 collection 过滤，事件带新文档内容；
+`Last-Event-ID`/`?since=` 从 2048 条内存环补发，窗口已过先发
+`resync` 事件；15 秒心跳；慢消费者队列满即断开、靠重连补发；
+写请求带 `x-jm-client-id` 时事件回带 `origin` 供回声抑制）。
+SDK `base.realtime.subscribe({collections, onEvent, onResync})`
+自动重连，多维表格已接入跨窗口实时刷新。服务器部署（systemd/Docker/
+反向代理/通配 DNS 与单域回退 `--single-domain` 的取舍）见
+`docs/deploy-daemon.md`。
+
 ### 鉴权（默认开启）
 
 - **主令牌**：首次启动生成，存 `<data-dir>/master-token`（0600），
@@ -120,8 +150,17 @@ curl http://127.0.0.1:8787/api/apps   # APP 注册表（manifest 扫描）
   `ai.chat`），
   越权 403，无/错令牌 401。文件 URL 可用 `?token=`（供 `<img>`）。
 - **Host 校验**：只接受 loopback 或 `--allowed-hosts a,b`
-  （`JM_ALLOWED_HOSTS`）的 Host 头，防 DNS rebinding；数据 API
-  不开 CORS。服务器部署到域名下时需配 `--allowed-hosts`。
+  （`JM_ALLOWED_HOSTS`）的 Host 头，防 DNS rebinding。服务器
+  部署到域名下时需配 `--allowed-hosts`。
+- **CORS**：默认不开（APP 与 daemon 同源）。独立 SDK 跨域时
+  `--cors-origins https://your.app`（`JM_CORS_ORIGINS`）精确
+  白名单，永不允许 credentials。
+- **限流与安全头**：API 按 IP/project/凭证三维度限流
+  （默认各 3000/分钟，`JM_RATE_LIMIT_*_PER_MIN` 可调，超限
+  429）；所有响应带 nosniff/Referrer-Policy/Permissions-
+  Policy/X-Frame-Options，APP 页带同源 CSP；请求体全局
+  4MiB 上限（文件上传 32MiB、备份导入 512MiB）。
+  审计见 `docs/security-audit-2027-01-01.md`。
 - **开发逃生口**：`--no-auth` 显式关闭鉴权（默认开，不要在
   部署环境使用）。
 
@@ -145,11 +184,26 @@ JM_AI_BASE_URL=https://api.deepseek.com/v1 JM_AI_MODEL=deepseek-chat JM_AI_API_K
 - `GET /api/ai/status`：是否配置、模型名、来源 origin（不含密钥）。
 - `GET/POST /api/ai/config`（主令牌专属）：设置表单读写
   base_url/model（密钥只写不读，空密钥保留旧值）。
-- `POST /api/ai/chat`：`{messages, temperature?, max_tokens?}` →
-  `{content, model}`，非流式；模型由 daemon 配置决定，调用方不能换。
-  未配置返回 503 并说明配法，上游超时 504、上游错误 502。
+- `POST /api/ai/chat`：`{messages, temperature?, max_tokens?, profile?}` →
+  `{content, model}`。未配置返回 503 并说明配法，上游超时 504、
+  上游错误 502。
+- `POST /api/ai/chat/stream`：同上入参，SSE 真流式透传上游增量：
+  `event: start` → `event: delta`（`{delta}`）→ `event: done`
+  （`{content, model, profile, usage}`）或 `event: error`；
+  客户端断开即取消上游生成。SDK：`base.ai.chatStream(messages,
+  {onDelta})`；侧边栏规划与多维表格简报已走真流式。
+- 多模型 profile：ai.json 可加 `profiles: [{name, base_url, model,
+  api_key}]` 与 `default_profile`（Console AI 页可编辑）；顶层配置
+  是名为 `default` 的 profile，`JM_AI_*` 环境变量只覆盖它。APP
+  默认只能用默认 profile，用其他 profile 须在 manifest
+  `ai_profiles` 里声明。
+- 用量统计：每次网关调用（流式/非流式、成功/失败）落
+  system.db `ai_usage`（project/profile/模型/延迟/token，上游
+  usage 优先、无则估算并标注）；Console AI 页看近 7 天总量、
+  成功率、按 APP/profile 分解与日趋势。
 - 权限：APP 令牌须在 manifest 声明 `ai.chat`，每次复检；主令牌全通。
-  SDK：`base.ai.chat(messages)` / `base.ai.status()`。
+  SDK：`base.ai.chat(messages)` / `base.ai.chatStream(...)` /
+  `base.ai.status()`。
 - 侧边栏自然语言指令：已知句式本地解析不花模型调用；未知指令经
   网关产出工具调用 JSON，严格校验后执行，写操作（点击/填写/保存）
   先在侧边栏确认。
@@ -162,19 +216,25 @@ JM_AI_BASE_URL=https://api.deepseek.com/v1 JM_AI_MODEL=deepseek-chat JM_AI_API_K
   任务只读列表（调度/下次运行/最近状态；数据经桥由宿主主令牌通道取，
   主令牌不进页面）。启动器只保留入口卡片。
 - **Playground** `base://playground`（工具栏 `</>`、启动器卡片）：
-  左侧 JS 编辑器（行号/Tab 缩进），右侧输出控制台（console.log/
-  返回值/错误/耗时），Cmd/Ctrl+Enter 运行。代码在 async 作用域执行，
-  可用 SDK 形态的 `base`（kv/collection/files/ai/fn/tasks/health）。
+  左侧 JS 编辑器（行号/Tab 缩进/语法高亮/括号匹配与自动闭合），
+  右侧输出控制台（console.log/返回值/错误/耗时，数组对象自动
+  表格渲染可切 JSON）+ 请求历史（每次 base 调用的方法/路径/
+  状态/耗时，可回放），Cmd/Ctrl+Enter 运行、Cmd/Ctrl+S 存片段。
+  代码在 async 作用域执行，可用 SDK 形态的 `base`（kv/collection/
+  files/ai（含 chatStream）/fn/tasks/backup/auth/realtime/
+  webhooks/mail/health）。
   目标 project 默认 `playground` 沙盒（全套数据权限、与真实 APP 隔离），
   也可选已装 APP 的 project——用其已批准权限，顶部横幅明示当前
   project 与权限，选真实 APP 时有警告。调用经桥由宿主代理：
   能力令牌只在宿主进程（daemon 主令牌专属
   `POST /api/playground/token` 解析），页面连能力令牌都拿不到，
   且宿主限制路径只能是所选 project 的 API / AI 网关 / health。
-  内置示例一键载入运行：健康检查、KV 读写删、collections 增删查、
-  文件上传下载、AI 对话、bitable `/fn/stats`（自动切 bitable）、
-  间隔任务看 runs。代码可保存为命名片段（playground 沙盒 KV），
-  重启仍在，可删除。
+  内置示例一键载入运行：健康检查、KV、collections、字段查询/
+  全文搜索、文件、AI 对话与流式+用量、用户认证、Realtime、
+  Webhook/邮件、项目备份、API Key 说明、bitable `/fn/stats`
+  （自动切 bitable）、任务（重试/超时/cron 时区/update）。
+  代码可保存为命名片段（playground 沙盒 KV，重启仍在），
+  支持搜索、重命名、导出/导入 JSON。
 - `GET /api/jobs`（主令牌专属）：跨 project 任务列表 + 最近运行状态，
   供设置页只读展示；APP 令牌仍走每 project 的 jobs 路由。
 
@@ -213,6 +273,20 @@ base.route("POST", "/inbound/:baseId", (req) => {
 `base.fn("/stats")` / `base.fn(path, {method, body, headers})`。
 示例见 `apps/bitable/functions/stats.js`（统计 + 入站 webhook）。
 
+共享模块：入口文件用 `import`/`export` 即按 ES module 执行，
+可相对导入本 APP `functions/` 内的文件（惯例放
+`functions/lib/*.js`，`import { x } from "./lib/util.js"`，
+`.js` 可省，`lib/util.js` 简写亦可）。loader 拒绝绝对路径、
+裸包名与逃出 `functions/` 的路径（含符号链接），静态循环
+依赖直接报错并给出链路；无 import/export 的旧文件仍按脚本
+执行。入口与 lib 改动都热重载。流式抓取：
+`base.fetchStream(url, {maxBytes, chunkBytes}, (text, i) => ...)`
+与 `base.fetch` 同白名单/超时，分块回调保序，返回
+`{status, bytes, chunks, truncated}`，`maxBytes` 默认 1MiB、
+上限 16MiB，超限截断并置 `truncated: true`。每次函数执行
+（HTTP 路由/定时 handler）写入统一日志（source `function`，
+含耗时与成败），Console 日志页可查。
+
 ### 任务引擎（定时 / 爬虫任务）
 
 daemon 内置任务引擎，任务与运行记录存 `<data-dir>/system.db`。
@@ -220,10 +294,23 @@ daemon 内置任务引擎，任务与运行记录存 `<data-dir>/system.db`。
 处理函数（与自定义路由同一 QuickJS 沙箱、同一权限复检）；
 `crawl` 用无头层（`crates/jm-headless` 的 HTTP 引擎：抓取 +
 提取标题/文本/链接/表格，**不跑 JS**）抓 URL 并写入指定
-collection。调度支持标准 5 段 cron（UTC）与 `interval_secs`
-间隔秒数。**错过运行直接跳过、不补跑**：daemon 停机或单次
-运行超时跨过触发点时，下次运行从当前时间重新计算，不会出现
-补跑风暴；崩溃时遗留的 running 记录重启后标记 failed。
+collection。调度支持标准 5 段 cron 与 `interval_secs` 间隔秒数。
+cron 按任务 `schedule.timezone`（IANA 名，如 `Asia/Shanghai`）
+墙钟求值；不填默认 daemon 系统时区（`JM_TIMEZONE` 环境变量
+优先），创建时落库为显式值，时区功能上线前的老任务保持 UTC。
+夏令时：不存在的墙钟时刻（春跳）当天跳过，重复的墙钟时刻
+（秋叠）只在第一次触发。失败可重试：`max_retries`（0-10）次
+额外尝试，`retry_backoff_secs`（默认 30）起指数退避翻倍、
+上限 3600s，每次尝试一条带 `attempt` 的运行记录。单次执行
+`timeout_secs` 上限（默认 300）：超时记 failed 并释放名额，
+底层工作不强杀（函数受 QuickJS deadline、crawl 受 HTTP
+超时约束），重试可能与僵尸尝试短暂重叠。全局并发上限
+`JM_MAX_CONCURRENT_JOBS`（默认 4）：超限的到期任务顺延到
+下一 tick，手动运行超限返回 429。**错过运行直接跳过、不补跑**：
+daemon 停机或单次运行超时跨过触发点时，下次运行从当前时间
+重新计算，不会出现补跑风暴；崩溃时遗留的 running 记录重启后
+标记 failed。Console「任务」页可创建/编辑/启停/删除/手动
+触发、预览下次运行、看运行历史详情（manifest 任务仅可启停）。
 
 声明方式二选一（可混用）：
 
@@ -247,7 +334,8 @@ curl -X POST localhost:8787/api/projects/bitable/jobs/<id>/run -H "Authorization
 curl localhost:8787/api/projects/bitable/jobs/<id>/runs -H "Authorization: Bearer $TOKEN"
 ```
 
-前端走 SDK `base.tasks.create/list/get/delete/run/runs`。
+前端走 SDK `base.tasks.create/update/preview/list/get/delete/run/runs`
+（update 为部分更新；preview 不落库预览下次运行时间）。
 `base.log` 输出进运行记录的 `log`，返回值进 `result` 摘要。
 
 crawl 的 SSRF 防护：目标 host 必须在白名单内——APP 任务用
@@ -288,7 +376,10 @@ V8+CDP，Apache-2.0）形态对，但 git-only 依赖 + V8 源码构建
 - 外壳 UI 页面在 `crates/jm-shell/ui/`，编译时嵌入二进制，经自定义 `base://` scheme 托管
   （`base://shell`、`base://launcher`、`base://sidebar`、`base://app/<id>`）。
 - 每个标签是独立的 CEF BrowserView（Alloy style），弹窗转为新标签。
-- 快捷键：Ctrl/Cmd+T 新标签、Ctrl/Cmd+W 关标签、Ctrl/Cmd+L 聚焦地址栏。
+- 快捷键：Ctrl/Cmd+T 新标签、Ctrl/Cmd+W 关标签、Ctrl/Cmd+L 聚焦地址栏、
+  Ctrl/Cmd+D 收藏、Ctrl/Cmd+H 历史、Ctrl/Cmd+F 页内查找（计数/上下跳转/Esc 关闭）、
+  Ctrl/Cmd+J 下载管理（直落 ~/Downloads，进度/取消/打开/所在目录）、
+  Ctrl/Cmd +/-/0 缩放（地址栏百分比指示，按站点记忆）。
 
 ## 消息桥协议 v1（JS ↔ Rust）
 
@@ -331,9 +422,21 @@ CDP（`execute_dev_tools_method` + observer，不开监听端口）操作当前
 `jm-contracts::AgentToolCall`，确定性指令解析（「提取表格」
 「点击 登录」「填写 #name 张三」）与后续 LLM/MCP 共用同一形状。
 
-「存入多维表格」由宿主执行：侧边栏只传提取数据，宿主读本地
-data-dir 的主令牌（远程 daemon 用 `JM_MASTER_TOKEN`），把提取行
-建成 bitable base 文档写入 daemon collections。令牌不进入任何页面。
+「存入多维表格」由宿主执行：宿主读本地 data-dir 的主令牌（远程
+daemon 用 `JM_MASTER_TOKEN`），把提取行建成 bitable base 文档，
+写入**数据分叉**待 Console「分叉审查」合并（主数据合并前不变，
+合并后可 undo）。令牌不进入任何页面。
+
+侧边栏是对话式 UI：消息流保留历史、工具结果内嵌卡片、当前页
+上下文卡片、快捷指令 chips。指令可规划为**多步计划**
+（`{"steps":[...]}`，上限 8 步，整链严格校验、一步不合法全拒）：
+确定性说法（「提取表格并存入多维表格」）不调模型，其余经 AI
+网关规划。含写操作的计划只确认一次（逐步列明、写步标注），
+随后按顺序执行并推送逐步进度，失败停在该步可从该步重试；
+`save_to_bitable {from_previous:true}` 消费宿主保留的上一步
+提取上下文，页面数据不经模型回抄。AI 规划经网关真流式
+（`/api/ai/chat/stream`）增量渲染，模型 delta 到达即显示，
+完成后以规划 summary 替换原始 JSON。
 
 ### AI 实时创建 APP
 
@@ -377,6 +480,24 @@ zip-slip/大小/文件数防护）。导入落到用户 APP 区
 /api/apps/{id}/uninstall` `{delete_data}`；注册表
 `GET /api/apps` 每项带 `entry_url`（独立 origin）、
 `approved_permissions`/`pending_permissions`/`approval_state`。
+
+### APP 商店（base://store）
+
+启动器「APP 商店」或地址栏 `base://store`：精选目录随 daemon
+二进制提供（`crates/jm-daemon/store/catalog.json` + 单文件模板，
+离线可用；当前客户 CRM / 记账本 / 习惯打卡），一键安装后走
+同一条权限审批链，卡片显示已安装版本与可更新提示（目录版本
+高于已装版本时）。也可从外部安装：https `.zip` URL，或 GitHub
+仓库（`owner/repo`、`owner/repo@分支` 或仓库 URL，拉 codeload
+zipball，仓库根需 `manifest.json`）。下载只认 https、拒带凭证
+URL、SSRF 校验每个解析地址、重定向逐跳复检、64MB 上限流式
+读取，zip 复用 zip-slip/大小/文件数防护；来源标注在 manifest
+的 `source`（store/url/github）与 `origin`（目录 id / 下载 URL /
+owner/repo@ref），由 daemon 按实际渠道盖章，包自称无效。
+接口（主令牌专属）：`GET /api/store/catalog`、
+`POST /api/store/install` `{kind: catalog|url|github, id|url|repo}`。
+开发逃生口（默认关）：`JM_STORE_ALLOW_INSECURE=1` 允许 http 与
+私网下载目标，`JM_STORE_GITHUB_BASE` 覆盖 codeload 基址。
 
 ### MCP（外部 AI 接入）
 

@@ -1,0 +1,20 @@
+[Unit]
+Description=jm-daemon (jmspace BaaS backend)
+After=network.target
+
+[Service]
+Type=simple
+User=jmspace
+Group=jmspace
+ExecStart=/opt/jmspace/jm-daemon --addr 127.0.0.1:8787 --data-dir /var/lib/jmspace --apps-dir /opt/jmspace/apps --allowed-hosts base.example.com --public-url https://base.example.com
+# Single-domain fallback (no wildcard DNS): append --single-domain
+# See docs/deploy-daemon.md for the origin/token trade-off.
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/jmspace
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

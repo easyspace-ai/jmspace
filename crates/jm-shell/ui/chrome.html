@@ -61,6 +61,34 @@
     user-select: text;
   }
   #address:focus { background: #fff; box-shadow: 0 1px 6px rgba(32,33,36,.28); }
+  #star.on { color: #f79009; }
+  #zoom { display: none; width: auto; padding: 0 10px; border-radius: 16px;
+    font-size: 12px; font-weight: 600; color: #0b57d0; background: #d3e3fd; }
+  #downloads { position: relative; }
+  #dl-badge { display: none; position: absolute; top: 0; right: 0; min-width: 16px;
+    height: 16px; padding: 0 4px; border-radius: 8px; background: #1a73e8; color: #fff;
+    font-size: 10px; line-height: 16px; text-align: center; }
+  #findbar { display: none; align-items: center; gap: 6px; height: 46px; flex: none;
+    padding: 5px 8px; background: #fff; border-bottom: 1px solid #dadce0; }
+  #findbar.open { display: flex; }
+  #find-input { flex: 1; height: 34px; border: 1px solid #dadce0; border-radius: 17px;
+    padding: 0 14px; font-size: 13.5px; outline: none; user-select: text; }
+  #find-input:focus { border-color: #1a73e8; box-shadow: 0 0 0 3px #e8f0fe; }
+  #find-count { color: #5f6368; font-size: 12.5px; min-width: 64px; text-align: center; }
+  #find-count.none { color: #b3261e; }
+  #suggest {
+    display: none; flex: none; background: #fff; margin: 0 8px 8px 8px;
+    border: 1px solid #dadce0; border-radius: 12px; overflow: hidden;
+    box-shadow: 0 8px 24px rgba(32,33,36,.18);
+  }
+  #suggest.open { display: block; }
+  .sug { display: flex; align-items: center; gap: 10px; padding: 9px 14px; cursor: pointer; }
+  .sug.sel { background: #e8f0fe; }
+  .sug .kind { flex: none; width: 18px; text-align: center; color: #80868b; }
+  .sug .kind.bm { color: #f79009; }
+  .sug .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+  .sug .u { color: #5f6368; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .sug .n { color: #9aa0a6; font-size: 11px; flex: none; }
 </style>
 </head>
 <body>
@@ -70,11 +98,23 @@
     <button class="navbtn" id="forward" title="前进">&#8594;</button>
     <button class="navbtn" id="reload" title="刷新">&#8635;</button>
     <input id="address" placeholder="输入网址或搜索内容" spellcheck="false">
+    <button class="navbtn" id="star" title="收藏此页 (Ctrl/Cmd+D)">&#9734;</button>
+    <button class="navbtn" id="zoom" title="缩放，点击恢复 100% (Ctrl/Cmd+0)">100%</button>
+    <button class="navbtn" id="downloads" title="下载 (Ctrl/Cmd+J)">&#8595;<span id="dl-badge"></span></button>
+    <button class="navbtn" id="history" title="历史记录 (Ctrl/Cmd+H)">&#128340;</button>
     <button class="navbtn" id="home" title="启动器">&#8962;</button>
     <button class="navbtn" id="playground" title="Playground：写 JS 调底座后端" style="font-size:12px">&lt;/&gt;</button>
     <button class="navbtn" id="settings" title="设置">&#9881;</button>
     <button class="navbtn" id="sidebar" title="Agent 侧边栏">&#9776;</button>
   </div>
+  <div id="findbar">
+    <input id="find-input" placeholder="在页面中查找" spellcheck="false">
+    <span id="find-count"></span>
+    <button class="navbtn" id="find-prev" title="上一个 (Shift+Enter)">&#8593;</button>
+    <button class="navbtn" id="find-next" title="下一个 (Enter)">&#8595;</button>
+    <button class="navbtn" id="find-close" title="关闭 (Esc)">&times;</button>
+  </div>
+  <div id="suggest"></div>
 <script>
   // Bridge protocol v1: JS -> Rust via console.log("__BASE_CMD__" + JSON)
   // Rust -> JS via window.__baseShellOnState(stateObject)
@@ -82,19 +122,120 @@
   var state = { tabs: [], active_id: null, sidebar_visible: false };
   var addressEl = document.getElementById('address');
   var addressFocused = false;
+  var sugItems = [], sugSel = -1, sugTimer = null;
+  function closeSuggest() {
+    sugItems = []; sugSel = -1;
+    var box = document.getElementById('suggest');
+    box.className = ''; box.innerHTML = '';
+    send({type:'chrome_expanded', expanded:false});
+  }
+  function renderSuggest() {
+    var box = document.getElementById('suggest');
+    if (!sugItems.length) { closeSuggest(); return; }
+    box.innerHTML = '';
+    sugItems.forEach(function(it, i){
+      var el = document.createElement('div');
+      el.className = 'sug' + (i === sugSel ? ' sel' : '');
+      el.innerHTML = '<span class="kind' + (it.kind==='bookmark'?' bm':'') + '">'
+        + (it.kind==='bookmark' ? '&#9733;' : '&#128340;') + '</span>'
+        + '<span class="t"></span><span class="u"></span>'
+        + (it.visit_count ? '<span class="n">' + it.visit_count + ' 次</span>' : '');
+      el.querySelector('.t').textContent = it.title || it.url;
+      el.querySelector('.u').textContent = it.url;
+      el.onmousedown = function(ev){
+        ev.preventDefault();
+        send({type:'navigate', input: it.url}); closeSuggest(); addressEl.blur();
+      };
+      box.appendChild(el);
+    });
+    box.className = 'open';
+    send({type:'chrome_expanded', expanded:true, rows:sugItems.length});
+  }
+  window.__baseShellOnSuggest = function(s) {
+    if (!addressFocused) return;
+    sugItems = s.items || []; sugSel = -1;
+    renderSuggest();
+  };
   addressEl.addEventListener('focus', function(){ addressFocused = true; addressEl.select(); });
-  addressEl.addEventListener('blur', function(){ addressFocused = false; render(); });
+  addressEl.addEventListener('blur', function(){
+    addressFocused = false; closeSuggest(); render();
+  });
+  addressEl.addEventListener('input', function(){
+    clearTimeout(sugTimer);
+    var q = addressEl.value;
+    sugTimer = setTimeout(function(){ send({type:'suggest', query:q}); }, 80);
+  });
   addressEl.addEventListener('keydown', function(e){
-    if (e.key === 'Enter') { send({type:'navigate', input: addressEl.value}); addressEl.blur(); }
-    if (e.key === 'Escape') { addressEl.blur(); }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (sugItems.length) {
+        e.preventDefault();
+        sugSel = e.key === 'ArrowDown'
+          ? Math.min(sugSel + 1, sugItems.length - 1)
+          : Math.max(sugSel - 1, -1);
+        renderSuggest();
+      }
+    } else if (e.key === 'Enter') {
+      var target = (sugSel >= 0 && sugItems[sugSel]) ? sugItems[sugSel].url : addressEl.value;
+      closeSuggest();
+      send({type:'navigate', input: target}); addressEl.blur();
+    } else if (e.key === 'Escape') { closeSuggest(); addressEl.blur(); }
   });
   document.getElementById('back').onclick = function(){ send({type:'back'}); };
   document.getElementById('forward').onclick = function(){ send({type:'forward'}); };
   document.getElementById('reload').onclick = function(){ send({type:'reload'}); };
+  document.getElementById('star').onclick = function(){ send({type:'toggle_bookmark'}); };
+  document.getElementById('history').onclick = function(){
+    send({type:'new_tab', url:'base://history'}); };
   document.getElementById('home').onclick = function(){ send({type:'navigate', input:'base://launcher'}); };
   document.getElementById('playground').onclick = function(){ send({type:'navigate', input:'base://playground'}); };
   document.getElementById('settings').onclick = function(){ send({type:'navigate', input:'base://settings'}); };
   document.getElementById('sidebar').onclick = function(){ send({type:'toggle_sidebar'}); };
+  document.getElementById('downloads').onclick = function(){
+    send({type:'new_tab', url:'base://downloads'}); };
+  document.getElementById('zoom').onclick = function(){
+    send({type:'zoom', action:'reset'}); };
+
+  // Find in page: host (Ctrl/Cmd+F) calls __baseShellOpenFind;
+  // typing starts a new search, Enter/arrows jump between
+  // matches, Esc/close stops and clears the highlight.
+  var findInput = document.getElementById('find-input');
+  var findTimer = null;
+  function findSend(findNext, forward) {
+    send({type:'find_in_page', text: findInput.value,
+          forward: forward !== false, find_next: !!findNext});
+  }
+  window.__baseShellOpenFind = function() {
+    document.getElementById('findbar').className = 'open';
+    send({type:'find_bar', open:true});
+    findInput.focus(); findInput.select();
+    if (findInput.value) findSend(false, true);
+  };
+  window.__baseShellCloseFind = function() {
+    document.getElementById('findbar').className = '';
+    document.getElementById('find-count').textContent = '';
+    send({type:'find_bar', open:false});
+    send({type:'stop_find'});
+  };
+  window.__baseShellOnFind = function(r) {
+    var el = document.getElementById('find-count');
+    if (!findInput.value) { el.textContent = ''; el.className = ''; return; }
+    if (!r.count) { el.textContent = '无结果'; el.className = 'none'; }
+    else {
+      el.textContent = r.ordinal + ' / ' + r.count;
+      el.className = '';
+    }
+  };
+  findInput.addEventListener('input', function(){
+    clearTimeout(findTimer);
+    findTimer = setTimeout(function(){ findSend(false, true); }, 120);
+  });
+  findInput.addEventListener('keydown', function(e){
+    if (e.key === 'Enter') { e.preventDefault(); findSend(true, !e.shiftKey); }
+    else if (e.key === 'Escape') { window.__baseShellCloseFind(); findInput.blur(); }
+  });
+  document.getElementById('find-next').onclick = function(){ findSend(true, true); findInput.focus(); };
+  document.getElementById('find-prev').onclick = function(){ findSend(true, false); findInput.focus(); };
+  document.getElementById('find-close').onclick = function(){ window.__baseShellCloseFind(); };
 
   function render() {
     var bar = document.getElementById('tabbar');
@@ -122,6 +263,18 @@
     document.getElementById('forward').disabled = !(active && active.can_go_forward);
     document.getElementById('sidebar').className =
       'navbtn' + (state.sidebar_visible ? ' on' : '');
+    var star = document.getElementById('star');
+    star.className = 'navbtn' + (state.active_bookmarked ? ' on' : '');
+    star.innerHTML = state.active_bookmarked ? '&#9733;' : '&#9734;';
+    star.disabled = !state.active_recordable;
+    var zoom = document.getElementById('zoom');
+    var zp = state.zoom_percent || 100;
+    zoom.style.display = zp !== 100 ? 'block' : 'none';
+    zoom.textContent = zp + '%';
+    var badge = document.getElementById('dl-badge');
+    var activeDl = state.downloads_active || 0;
+    badge.style.display = activeDl > 0 ? 'block' : 'none';
+    badge.textContent = activeDl;
     if (!addressFocused && active) addressEl.value = active.url || '';
   }
   window.__baseShellOnState = function(s) { state = s; render(); };

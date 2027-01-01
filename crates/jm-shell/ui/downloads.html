@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>下载</title>
+<script>
+(function(){var d=window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches;
+document.documentElement.dataset.theme=d?'dark':'light';})();
+</script>
+<style>
+  :root{--bg:#f6f7f9;--surface:#fff;--border:#e4e7ec;--border-soft:#eef1f5;--text:#101828;
+    --muted:#667085;--faint:#98a2b3;--accent:#2563eb;--accent-soft:#eff4ff;--accent-text:#175cd3;
+    --err-bg:#fef3f2;--err-text:#b42318;--ok-text:#027a48;--tag-bg:#f2f4f7;
+    --shadow:0 1px 2px rgba(16,24,40,.05)}
+  html[data-theme="dark"]{--bg:#131316;--surface:#1c1c20;--border:#2e2e35;--border-soft:#26262c;
+    --text:#f2f4f7;--muted:#a6adbb;--faint:#7d8595;--accent:#5b8cff;--accent-soft:#1d2a4a;
+    --accent-text:#93b8ff;--err-bg:#3a1714;--err-text:#f97066;--ok-text:#32d583;
+    --tag-bg:#2a2a31;--shadow:none}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);
+    color:var(--text);font-size:14px;min-height:100vh}
+  .wrap{max-width:860px;margin:0 auto;padding:40px 32px 64px}
+  header{display:flex;align-items:center;gap:14px;margin-bottom:8px}
+  .logo{width:42px;height:42px;border-radius:11px;background:var(--accent);color:#fff;
+    display:grid;place-items:center;font-size:20px;flex:none}
+  h1{font-size:22px;font-weight:650}
+  .sub{color:var(--muted);font-size:13px;margin-top:2px;word-break:break-all}
+  .spacer{flex:1}
+  button{padding:8px 14px;border:1px solid var(--border);border-radius:10px;cursor:pointer;
+    font-size:13px;background:var(--surface);color:var(--text)}
+  button.danger{background:var(--err-bg);color:var(--err-text);border-color:transparent}
+  button:hover{filter:brightness(.97)}
+  .banner{display:none;border-radius:12px;padding:12px 16px;margin:16px 0 0;font-size:13px;
+    background:var(--accent-soft);color:var(--accent-text)}
+  .banner.show{display:block}
+  .list{background:var(--surface);border:1px solid var(--border);border-radius:14px;
+    box-shadow:var(--shadow);overflow:hidden;margin-top:20px}
+  .row{display:flex;align-items:center;gap:12px;padding:14px 16px;
+    border-top:1px solid var(--border-soft)}
+  .row:first-child{border-top:0}
+  .row .main{flex:1;min-width:0}
+  .row .name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .url{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;
+    text-overflow:ellipsis;margin-top:2px}
+  .row .status{font-size:12.5px;margin-top:4px;color:var(--muted)}
+  .row .status.complete{color:var(--ok-text)}
+  .row .status.canceled,.row .status.interrupted{color:var(--err-text)}
+  .bar{height:5px;border-radius:3px;background:var(--tag-bg);margin-top:8px;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--accent);border-radius:3px;
+    transition:width .25s}
+  .row .acts{display:flex;gap:6px;flex:none}
+  .row .acts button{padding:6px 10px;font-size:12.5px}
+  .empty{color:var(--muted);text-align:center;padding:48px 0;font-size:13.5px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">&#8595;</div>
+    <div><h1>下载</h1><div class="sub" id="dir">下载记录</div></div>
+    <div class="spacer"></div>
+    <button id="open-history">历史记录</button>
+    <button class="danger" id="clear">清除已完成记录</button>
+  </header>
+  <div class="banner" id="banner"></div>
+  <div id="box"></div>
+</div>
+<script>
+  function send(cmd){ console.log("__BASE_CMD__"+JSON.stringify(cmd)); }
+  var items=[];
+  function esc(s){return String(s||'').replace(/[&<>"']/g,function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+  function size(n){
+    if(n==null||n<0)return '未知大小';
+    if(n<1024)return n+' B';
+    if(n<1048576)return (n/1024).toFixed(1)+' KB';
+    if(n<1073741824)return (n/1048576).toFixed(1)+' MB';
+    return (n/1073741824).toFixed(2)+' GB';
+  }
+  function statusText(d){
+    if(d.status==='in_progress'){
+      var s='下载中 '+size(d.received_bytes);
+      if(d.total_bytes>0)s+=' / '+size(d.total_bytes);
+      if(d.percent>=0)s+='（'+d.percent+'%）';
+      if(d.speed_bps>0)s+=' · '+size(d.speed_bps)+'/s';
+      return s;
+    }
+    if(d.status==='complete')return '已完成 · '+size(d.received_bytes);
+    if(d.status==='canceled')return '已取消 · '+size(d.received_bytes);
+    return '已中断 · '+size(d.received_bytes);
+  }
+  function render(){
+    var box=document.getElementById('box');
+    if(!items.length){
+      box.innerHTML='<div class="empty">还没有下载<br>在网页里点击下载链接后会出现在这里</div>';
+      return;
+    }
+    var html='<div class="list">';
+    items.forEach(function(d){
+      html+='<div class="row"><div class="main">'
+        +'<div class="name">'+esc(d.filename)+'</div>'
+        +'<div class="url">'+esc(d.url)+'</div>'
+        +'<div class="status '+esc(d.status)+'">'+esc(statusText(d))+'</div>';
+      if(d.status==='in_progress'&&d.percent>=0)
+        html+='<div class="bar"><i style="width:'+d.percent+'%"></i></div>';
+      html+='</div><div class="acts">';
+      if(d.status==='in_progress')
+        html+='<button data-cancel="'+d.id+'">取消</button>';
+      if(d.status==='complete')
+        html+='<button data-open="'+d.id+'">打开</button>'
+             +'<button data-reveal="'+d.id+'">所在目录</button>';
+      html+='<button data-del="'+d.id+'" title="删除记录（不删文件）">删除记录</button>';
+      html+='</div></div>';
+    });
+    html+='</div>';
+    box.innerHTML=html;
+    function bind(attr,type){
+      box.querySelectorAll('['+attr+']').forEach(function(btn){
+        btn.onclick=function(){ send({type:type,id:Number(btn.getAttribute(attr))}); };
+      });
+    }
+    bind('data-cancel','cancel_download');
+    bind('data-open','open_download');
+    bind('data-reveal','reveal_download');
+    bind('data-del','delete_download');
+  }
+  document.getElementById('clear').onclick=function(){
+    if(confirm('清除全部已完成/已取消/已中断的下载记录？文件不受影响。'))
+      send({type:'clear_downloads'});
+  };
+  document.getElementById('open-history').onclick=function(){
+    send({type:'navigate',input:'base://history'}); };
+  window.__baseDownloadsOnState=function(s){
+    items=s.downloads||[];
+    if(s.download_dir)
+      document.getElementById('dir').textContent='保存到 '+s.download_dir;
+    var b=document.getElementById('banner');
+    if(s.message){ b.textContent=s.message; b.className='banner show'; }
+    render();
+  };
+  render();
+  send({type:'ready'});
+  send({type:'refresh_downloads'});
+</script>
+</body>
+</html>

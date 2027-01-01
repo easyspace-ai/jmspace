@@ -214,8 +214,10 @@ def main():
     # 3. Notes + bitable on different origins; cross-origin read blocked.
     open_launcher()
     click_card("笔记")
-    wait_for("notes tab", lambda: ws_for("http://notes.localhost:8787/"))
-    notes_origin = evaluate(ws_for("http://notes.localhost:8787/"), "location.origin")
+    # Target URL flickers to '' during navigation commit; read the
+    # origin through wait_for like the bitable check below.
+    notes_origin = wait_for("notes tab", lambda: evaluate(
+        ws_for("http://notes.localhost:8787/"), "location.origin"))
     assert notes_origin == "http://notes.localhost:8787", notes_origin
     send_cmd({"type": "new_tab", "url": "http://bitable.localhost:8787/"})
     wait_for("bitable tab", lambda: ws_for("http://bitable.localhost:8787/"))

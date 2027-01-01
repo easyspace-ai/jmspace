@@ -27,11 +27,11 @@ use std::path::{Component, Path as FsPath, PathBuf};
 
 use crate::appgen::{copy_dir, user_apps_dir};
 use crate::{
-    AppState, app_info, clear_approval, declared_permissions, err, invalidate_registry,
-    random_hex, record_approval, scan_manifests, unix_millis,
+    AppState, app_info, clear_approval, declared_permissions, err, invalidate_registry, random_hex,
+    record_approval, scan_manifests, unix_millis,
 };
 
-const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE_FILES: usize = 2000;
 
 fn backups_dir(state: &AppState) -> PathBuf {
@@ -121,7 +121,7 @@ fn read_u32(b: &[u8], at: usize) -> Option<u32> {
     ]))
 }
 
-fn extract_zip(bytes: &[u8], dst: &FsPath) -> Result<(), String> {
+pub(crate) fn extract_zip(bytes: &[u8], dst: &FsPath) -> Result<(), String> {
     // End of central directory record: scan the tail for PK\x05\x06.
     let tail_start = bytes.len().saturating_sub(65_557);
     let eocd = (tail_start..bytes.len().saturating_sub(21))
@@ -157,11 +157,7 @@ fn extract_zip(bytes: &[u8], dst: &FsPath) -> Result<(), String> {
         }
         // Zip-slip guard: only plain relative paths inside dst.
         let rel = FsPath::new(&name);
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
+        if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(format!("zip 条目路径不安全：{name}"));
         }
         if rel
@@ -242,10 +238,11 @@ pub(crate) async fn import_app(
             &format!("路径不存在：{}", req.path),
         ));
     }
-    let staging = state
-        .data_dir
-        .join("app-imports")
-        .join(format!("import-{}-{}", unix_millis(), random_hex(4)));
+    let staging = state.data_dir.join("app-imports").join(format!(
+        "import-{}-{}",
+        unix_millis(),
+        random_hex(4)
+    ));
     let staged = (|| -> Result<PathBuf, String> {
         std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
         if src.is_dir() {
@@ -273,69 +270,164 @@ pub(crate) async fn import_app(
             return Err(err(StatusCode::BAD_REQUEST, &e));
         }
     };
-    let result = (|| -> Result<AppInfo, (StatusCode, Json<ApiError>)> {
-        let mut manifest: AppManifest =
-            std::fs::read_to_string(root.join("manifest.json"))
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .ok_or_else(|| err(StatusCode::BAD_REQUEST, "manifest.json 不是合法 JSON"))?;
-        let builtin_ids: Vec<String> = scan_manifests(&state.apps_dir)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        validate_import_manifest(&manifest, &builtin_ids)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
-        // Servable shape: dist/index.html, or index.html at the
-        // package root (zero-build static app).
-        if !root.join("dist/index.html").is_file() {
-            if root.join("index.html").is_file() {
-                manifest.static_app = true;
-            } else {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    "包里没有可运行的前端（需要 dist/index.html 或根目录 index.html）",
-                ));
-            }
-        }
-        if manifest.entry.is_empty() {
-            manifest.entry = "index.html".to_string();
-        }
-        manifest.source = "user".to_string();
-        // Persist the normalized manifest (source/static/entry).
-        std::fs::write(
-            root.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
-        )
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-
-        let target = user_apps_dir(&state).join(&manifest.id);
-        if target.join("manifest.json").is_file() {
-            // Update: back up the previous version first. The
-            // approval record is untouched, so permissions the
-            // new version adds remain pending.
-            let old_version = scan_manifests(&user_apps_dir(&state))
-                .into_iter()
-                .find(|m| m.id == manifest.id)
-                .map(|m| m.version)
-                .unwrap_or_else(|| "0.0.0".to_string());
-            let backup = backups_dir(&state)
-                .join(&manifest.id)
-                .join(format!("v{old_version}-{}", unix_millis()));
-            copy_dir(&target, &backup)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-            std::fs::remove_dir_all(&target)
-                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-        }
-        copy_dir(&root, &target)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
-        invalidate_registry(&state);
-        crate::tasks::sync_manifest_jobs(&state);
-        let installed = find_manifest(&state, &manifest.id)
-            .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "导入后注册表读取失败"))?;
-        Ok(app_info(&state, &installed, &headers))
-    })();
+    let result = install_from_root(&state, &root, "user", &req.path, &headers);
     let _ = std::fs::remove_dir_all(&staging);
+    if let Ok(info) = &result {
+        crate::logs::emit(
+            &state,
+            "info",
+            "app",
+            Some(&info.id),
+            format!("导入 APP {}（本地包，待批准权限）", info.id),
+            serde_json::json!({ "origin": req.path, "version": info.version }),
+        );
+    }
     result.map(|info| (StatusCode::CREATED, Json(info)))
+}
+
+/// Install a staged package root (manifest.json at `root`) into
+/// the user apps area under the given source/origin labels. This
+/// is the single funnel for local import, store catalog, URL and
+/// GitHub installs: same manifest validation, same backup-on-
+/// update, and the approval record is never touched here, so a
+/// new app (or new permissions in an update) stays pending until
+/// the user approves in the launcher/store.
+pub(crate) fn install_from_root(
+    state: &AppState,
+    root: &FsPath,
+    source: &str,
+    origin: &str,
+    headers: &HeaderMap,
+) -> Result<AppInfo, (StatusCode, Json<ApiError>)> {
+    let mut manifest: AppManifest = std::fs::read_to_string(root.join("manifest.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "manifest.json 不是合法 JSON"))?;
+    let builtin_ids: Vec<String> = scan_manifests(&state.apps_dir)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    validate_import_manifest(&manifest, &builtin_ids)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    // Servable shape: dist/index.html, or index.html at the
+    // package root (zero-build static app).
+    if !root.join("dist/index.html").is_file() {
+        if root.join("index.html").is_file() {
+            manifest.static_app = true;
+        } else {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "包里没有可运行的前端（需要 dist/index.html 或根目录 index.html）",
+            ));
+        }
+    }
+    if manifest.entry.is_empty() {
+        manifest.entry = "index.html".to_string();
+    }
+    // Source/origin are stamped by the daemon from the actual
+    // install channel; a package cannot label itself trusted.
+    manifest.source = source.to_string();
+    manifest.origin = origin.to_string();
+    std::fs::write(
+        root.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    )
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+
+    let target = user_apps_dir(state).join(&manifest.id);
+    if target.join("manifest.json").is_file() {
+        let old_version = scan_manifests(&user_apps_dir(state))
+            .into_iter()
+            .find(|m| m.id == manifest.id)
+            .map(|m| m.version)
+            .unwrap_or_else(|| "0.0.0".to_string());
+        let backup = backups_dir(state)
+            .join(&manifest.id)
+            .join(format!("v{old_version}-{}", unix_millis()));
+        copy_dir(&target, &backup)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+        std::fs::remove_dir_all(&target)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    }
+    copy_dir(root, &target).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    invalidate_registry(state);
+    crate::tasks::sync_manifest_jobs(state);
+    let installed = find_manifest(state, &manifest.id)
+        .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "导入后注册表读取失败"))?;
+    Ok(app_info(state, &installed, headers))
+}
+
+/// Install from in-memory zip bytes (URL/GitHub download): same
+/// zip-slip/size guards as local .zip import, then the funnel.
+pub(crate) fn install_zip_bytes(
+    state: &AppState,
+    bytes: &[u8],
+    source: &str,
+    origin: &str,
+    headers: &HeaderMap,
+) -> Result<AppInfo, (StatusCode, Json<ApiError>)> {
+    if bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(err(StatusCode::BAD_REQUEST, "APP 包过大（>64MB）"));
+    }
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "下载内容不是 zip 包（缺少 PK 头）",
+        ));
+    }
+    let staging = state.data_dir.join("app-imports").join(format!(
+        "store-{}-{}",
+        unix_millis(),
+        random_hex(4)
+    ));
+    let staged = (|| -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        extract_zip(bytes, &staging)?;
+        package_root(&staging)
+            .ok_or_else(|| "包里找不到 manifest.json（应在包根目录或唯一顶层文件夹内）".to_string())
+    })();
+    let result = match staged {
+        Ok(root) => install_from_root(state, &root, source, origin, headers),
+        Err(e) => Err(err(StatusCode::BAD_REQUEST, &e)),
+    };
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+/// Install from in-memory files (store catalog templates shipped
+/// with the daemon): writes them to staging, then the funnel.
+pub(crate) fn install_files(
+    state: &AppState,
+    files: &[(&str, &str)],
+    source: &str,
+    origin: &str,
+    headers: &HeaderMap,
+) -> Result<AppInfo, (StatusCode, Json<ApiError>)> {
+    let staging = state.data_dir.join("app-imports").join(format!(
+        "store-{}-{}",
+        unix_millis(),
+        random_hex(4)
+    ));
+    let staged = (|| -> Result<(), String> {
+        for (name, content) in files {
+            let rel = FsPath::new(name);
+            if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+                return Err(format!("模板文件路径不安全：{name}"));
+            }
+            let to = staging.join(rel);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&to, content).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    let result = match staged {
+        Ok(()) => install_from_root(state, &staging, source, origin, headers),
+        Err(e) => Err(err(StatusCode::BAD_REQUEST, &e)),
+    };
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 /// POST /api/apps/{app_id}/approve — master only. Approves the
@@ -350,8 +442,8 @@ pub(crate) async fn approve_app(
     if !valid_project_id(&app_id) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid app id"));
     }
-    let manifest = find_manifest(&state, &app_id)
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "APP 不存在"))?;
+    let manifest =
+        find_manifest(&state, &app_id).ok_or_else(|| err(StatusCode::NOT_FOUND, "APP 不存在"))?;
     let declared = declared_permissions(&manifest);
     let approved = match req.permissions {
         Some(list) => {
@@ -375,6 +467,14 @@ pub(crate) async fn approve_app(
     if manifest.source != "builtin" {
         record_approval(&state, &app_id, &approved);
     }
+    crate::logs::emit(
+        &state,
+        "info",
+        "app",
+        Some(&app_id),
+        format!("批准 APP {app_id} 权限"),
+        serde_json::json!({ "permissions": approved }),
+    );
     invalidate_registry(&state);
     crate::tasks::sync_manifest_jobs(&state);
     Ok(Json(app_info(&state, &manifest, &headers)))
@@ -392,8 +492,8 @@ pub(crate) async fn uninstall_app(
     if !valid_project_id(&app_id) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid app id"));
     }
-    let manifest = find_manifest(&state, &app_id)
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "APP 不存在"))?;
+    let manifest =
+        find_manifest(&state, &app_id).ok_or_else(|| err(StatusCode::NOT_FOUND, "APP 不存在"))?;
     if manifest.source == "builtin" {
         return Err(err(StatusCode::FORBIDDEN, "内置 APP 不能卸载"));
     }
@@ -403,8 +503,9 @@ pub(crate) async fn uninstall_app(
     let _ = std::fs::remove_dir_all(backups_dir(&state).join(&app_id));
     clear_approval(&state, &app_id);
     if req.delete_data {
-        // Close the cached project connection before deleting.
-        state.dbs.lock().expect("db mutex").remove(&app_id);
+        // Close pooled project connections before deleting;
+        // the guard blocks new opens until files are gone.
+        let _evict = state.evict_db(&app_id);
         let projects = state.data_dir.join("projects");
         let _ = std::fs::remove_file(projects.join(format!("{app_id}.db")));
         let _ = std::fs::remove_file(projects.join(format!("{app_id}.db-wal")));
@@ -422,6 +523,14 @@ pub(crate) async fn uninstall_app(
     }
     invalidate_registry(&state);
     crate::tasks::sync_manifest_jobs(&state);
+    crate::logs::emit(
+        &state,
+        "warn",
+        "app",
+        Some(&app_id),
+        format!("卸载 APP {app_id}"),
+        serde_json::json!({ "delete_data": req.delete_data }),
+    );
     Ok(Json(serde_json::json!({
         "uninstalled": app_id,
         "data_deleted": req.delete_data,
@@ -446,6 +555,10 @@ mod tests {
             schedules: Vec::new(),
             static_app: true,
             source: "user".into(),
+            origin: String::new(),
+            require_auth: false,
+            ai_profiles: Vec::new(),
+            public_functions: Vec::new(),
         }
     }
 
@@ -453,7 +566,9 @@ mod tests {
     fn import_manifest_validation() {
         let builtins = vec!["notes".to_string()];
         assert!(validate_import_manifest(&manifest("crm", &["data.kv"]), &builtins).is_ok());
-        assert!(validate_import_manifest(&manifest("crm", &["functions", "tasks"]), &builtins).is_ok());
+        assert!(
+            validate_import_manifest(&manifest("crm", &["functions", "tasks"]), &builtins).is_ok()
+        );
         for bad in [
             manifest("notes", &["data.kv"]),
             manifest("CRM", &["data.kv"]),
@@ -461,7 +576,10 @@ mod tests {
             manifest("crm", &["root"]),
             manifest("crm", &["data.kv", "shell.exec"]),
         ] {
-            assert!(validate_import_manifest(&bad, &builtins).is_err(), "{bad:?}");
+            assert!(
+                validate_import_manifest(&bad, &builtins).is_err(),
+                "{bad:?}"
+            );
         }
     }
 

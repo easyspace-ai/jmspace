@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APP 商店</title>
+<script>
+(function () {
+  var dark = window.matchMedia &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)')
+      .addEventListener('change', function (e) {
+        document.documentElement.dataset.theme = e.matches ? 'dark' : 'light';
+      });
+  }
+})();
+</script>
+<style>
+  :root {
+    --bg: #f6f7f9; --surface: #ffffff; --surface-2: #f9fafb;
+    --border: #e4e7ec; --text: #101828; --muted: #667085; --faint: #98a2b3;
+    --accent: #2563eb; --accent-soft: #eff4ff; --accent-text: #175cd3;
+    --ok-bg: #ecfdf3; --ok-text: #027a48;
+    --err-bg: #fef3f2; --err-text: #b42318;
+    --warn-bg: #fffaeb; --warn-text: #b54708;
+    --tag-bg: #f2f4f7; --shadow: 0 1px 2px rgba(16,24,40,.05);
+  }
+  html[data-theme="dark"] {
+    --bg: #131316; --surface: #1c1c20; --surface-2: #232329;
+    --border: #2e2e35; --text: #f2f4f7; --muted: #a6adbb; --faint: #7d8595;
+    --accent: #5b8cff; --accent-soft: #1d2a4a; --accent-text: #93b8ff;
+    --ok-bg: #0d2b1d; --ok-text: #32d583;
+    --err-bg: #3a1714; --err-text: #f97066;
+    --warn-bg: #36270a; --warn-text: #fdb022;
+    --tag-bg: #2a2a31; --shadow: none;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC",
+      "Microsoft YaHei", "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); font-size: 14px;
+    -webkit-font-smoothing: antialiased; min-height: 100vh; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 40px 32px 64px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+  .logo { width: 42px; height: 42px; border-radius: 11px; flex: none;
+    background: var(--accent); color: #fff; display: grid; place-items: center;
+    font-size: 20px; }
+  header h1 { font-size: 22px; font-weight: 650; }
+  header .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .banner { border-radius: 12px; padding: 12px 16px; margin: 16px 0;
+    font-size: 13px; line-height: 1.65; display: none; }
+  .banner.info { display: block; background: var(--accent-soft); color: var(--accent-text); }
+  .banner.failed { display: block; background: var(--err-bg); color: var(--err-text); }
+  h2.section { font-size: 13px; font-weight: 650; letter-spacing: .04em;
+    color: var(--muted); margin: 28px 0 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 20px; box-shadow: var(--shadow);
+    display: flex; flex-direction: column; }
+  .card .top { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
+  .icon { width: 44px; height: 44px; border-radius: 11px; flex: none;
+    display: grid; place-items: center; font-size: 22px; color: #fff; }
+  .name { font-size: 15px; font-weight: 650; }
+  .ver { color: var(--faint); font-size: 11.5px; margin-top: 2px; }
+  .badges { margin-left: auto; display: flex; flex-direction: column; gap: 5px; align-items: flex-end; }
+  .badge { font-size: 11px; border-radius: 999px; padding: 2px 8px; white-space: nowrap;
+    background: var(--tag-bg); color: var(--muted); }
+  .badge.ok { background: var(--ok-bg); color: var(--ok-text); }
+  .badge.pending { background: var(--err-bg); color: var(--err-text); font-weight: 600; }
+  .badge.update { background: var(--warn-bg); color: var(--warn-text); font-weight: 600; }
+  .desc { font-size: 13px; color: var(--muted); line-height: 1.55; flex: 1; }
+  .meta { font-size: 12px; color: var(--faint); margin-top: 10px; line-height: 1.6; word-break: break-all; }
+  .perms { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 10px; }
+  .perms span { font-size: 11px; background: var(--tag-bg); color: var(--muted);
+    border-radius: 6px; padding: 2px 7px; }
+  .actions { display: flex; gap: 8px; margin-top: 14px; }
+  button { padding: 8px 16px; border: 0; border-radius: 9px; cursor: pointer;
+    font-size: 13px; background: var(--tag-bg); color: var(--text); }
+  button.primary { background: var(--accent); color: #fff; }
+  button:disabled { opacity: .55; cursor: default; }
+  .install-box { background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 20px; box-shadow: var(--shadow); }
+  .install-box p { color: var(--muted); font-size: 13px; line-height: 1.65; margin-bottom: 12px; }
+  .install-row { display: flex; gap: 10px; margin-bottom: 10px; }
+  .install-row:last-child { margin-bottom: 0; }
+  .install-row input { flex: 1; padding: 11px 14px; border: 1px solid var(--border);
+    border-radius: 10px; font-size: 13px; background: var(--surface-2);
+    color: var(--text); outline: none; }
+  .install-row input:focus { border-color: var(--accent); }
+  .empty { color: var(--muted); font-size: 13.5px; background: var(--surface);
+    border: 1px dashed var(--border); border-radius: 14px; padding: 32px 24px; text-align: center; }
+  footer { margin-top: 36px; color: var(--faint); font-size: 12px; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">🛍</div>
+    <div>
+      <h1>APP 商店</h1>
+      <div class="sub">精选模板一键安装 · 也可从 URL / GitHub 安装 · 安装后需批准权限才启用</div>
+    </div>
+  </header>
+  <div class="banner" id="message"></div>
+
+  <h2 class="section">精选 APP（随底座提供，离线可用）</h2>
+  <div class="grid" id="grid"><div class="empty">正在读取精选目录…</div></div>
+
+  <h2 class="section">从外部安装</h2>
+  <div class="install-box">
+    <p>外部 APP 包需含 <code>manifest.json</code>（包根目录或唯一顶层文件夹）与前端
+    （<code>dist/index.html</code> 或根目录 <code>index.html</code>）。下载经 SSRF 校验、
+    大小上限 64MB，zip 路径穿越会被拒绝；来源会标注在 APP 上，权限仍需你批准。</p>
+    <div class="install-row">
+      <input id="url-input" placeholder="https://example.com/my-app.zip">
+      <button class="primary" id="url-btn">从 URL 安装</button>
+    </div>
+    <div class="install-row">
+      <input id="github-input" placeholder="owner/repo 或 owner/repo@分支 或 GitHub 仓库 URL">
+      <button class="primary" id="github-btn">从 GitHub 安装</button>
+    </div>
+  </div>
+
+  <footer>本地目录 / .zip 导入在启动器「安装 APP」；AI 生成在 Agent 侧边栏。所有来源共用同一条权限审批链。</footer>
+</div>
+<script>
+  function send(cmd) { console.log("__BASE_CMD__" + JSON.stringify(cmd)); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  var PERM_SHORT = {
+    'data.kv': 'KV', 'data.collections': '数据', 'files': '文件',
+    'ai.chat': 'AI', 'functions': '函数', 'tasks': '任务'
+  };
+  var busy = false;
+  function showMessage(text, failed) {
+    var msg = document.getElementById('message');
+    msg.className = 'banner ' + (failed ? 'failed' : 'info');
+    msg.textContent = text;
+  }
+  function install(cmd, label) {
+    if (busy) return;
+    busy = true;
+    showMessage('正在安装' + label + ' …（下载与校验可能需要几秒）');
+    send(cmd);
+    setTimeout(function () { busy = false; }, 1500);
+  }
+  document.getElementById('url-btn').onclick = function () {
+    var url = document.getElementById('url-input').value.trim();
+    if (!url) { document.getElementById('url-input').focus(); return; }
+    install({ type: 'store_install', kind: 'url', url: url }, ' URL 包');
+  };
+  document.getElementById('github-btn').onclick = function () {
+    var repo = document.getElementById('github-input').value.trim();
+    if (!repo) { document.getElementById('github-input').focus(); return; }
+    install({ type: 'store_install', kind: 'github', repo: repo }, ' GitHub 仓库');
+  };
+  ['url-input', 'github-input'].forEach(function (id) {
+    document.getElementById(id).addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') document.getElementById(id.replace('input', 'btn')).click();
+    });
+  });
+
+  function render(apps) {
+    var grid = document.getElementById('grid');
+    grid.innerHTML = '';
+    if (!apps || !apps.length) {
+      grid.innerHTML = '<div class="empty">精选目录为空，或 daemon 未运行。</div>';
+      return;
+    }
+    apps.forEach(function (app) {
+      var badges = '<span class="badge">' + esc(app.category || '精选') + '</span>';
+      var actions = '';
+      if (!app.installed) {
+        actions = '<button class="primary" data-act="install">一键安装</button>';
+      } else if (app.approval_state === 'pending' || app.approval_state === 'partial') {
+        badges += '<span class="badge pending">待批准权限</span>';
+        actions = '<button class="primary" data-act="approve">批准权限</button>';
+      } else {
+        badges += '<span class="badge ok">已安装 v' + esc(app.installed_version || '') + '</span>';
+        actions = '<button class="primary" data-act="open">打开</button>';
+      }
+      if (app.installed && app.update_available) {
+        badges += '<span class="badge update">可更新到 v' + esc(app.version) + '</span>';
+        actions += '<button data-act="install">更新</button>';
+      }
+      var perms = (app.permissions || []).map(function (p) {
+        return '<span>' + esc(PERM_SHORT[p] || p) + ' · ' + esc(p) + '</span>';
+      }).join('');
+      var meta = app.installed
+        ? '来源：' + esc(app.installed_origin || app.installed_source || '精选目录')
+        : '来源：精选目录（随底座提供）';
+      var el = document.createElement('div');
+      el.className = 'card';
+      el.dataset.appId = app.id;
+      el.innerHTML =
+        '<div class="top"><div class="icon" style="background:' + esc(app.color || '#5f6368') + '">' +
+          esc(app.icon || '🧩') + '</div>' +
+          '<div><div class="name">' + esc(app.name) + '</div>' +
+          '<div class="ver">' + esc(app.id) + ' · v' + esc(app.version) + '</div></div>' +
+          '<div class="badges">' + badges + '</div></div>' +
+        '<div class="desc">' + esc(app.description || '') + '</div>' +
+        '<div class="perms">' + perms + '</div>' +
+        '<div class="meta">' + meta + '</div>' +
+        '<div class="actions">' + actions + '</div>';
+      el.querySelectorAll('button[data-act]').forEach(function (btn) {
+        btn.onclick = function () {
+          if (btn.dataset.act === 'install') {
+            install({ type: 'store_install', kind: 'catalog', id: app.id },
+              '「' + app.name + '」');
+          } else if (btn.dataset.act === 'approve') {
+            showMessage('正在批准「' + app.name + '」的权限…');
+            send({ type: 'approve_app', app: app.id });
+          } else if (btn.dataset.act === 'open') {
+            send({ type: 'open_app', app: app.id });
+          }
+        };
+      });
+      grid.appendChild(el);
+    });
+  }
+
+  // Shell pushes {catalog, daemon, message} here.
+  window.__baseStoreOnState = function (state) {
+    if (state.message) {
+      var failed = /失败|拒绝|错误|不存在|不合法|过大/.test(state.message);
+      showMessage(state.message, failed);
+      busy = false;
+    }
+    render((state.catalog && state.catalog.apps) || []);
+  };
+  send({ type: 'ready' });
+  send({ type: 'refresh_store' });
+</script>
+</body>
+</html>

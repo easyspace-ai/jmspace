@@ -19,11 +19,17 @@
 //! POSTs a bitable base document to the collections API.
 //!
 //! Free-text instructions: known phrasings parse deterministically
-//! (no model call); anything else goes to the daemon AI gateway
-//! (master token, shell-side only) which must return one
-//! AgentToolCall JSON object, strictly validated before anything
-//! executes. Write tools (click/fill/save) from an instruction
-//! always ask for confirmation in the sidebar first.
+//! (no model call, incl. multi-step chains like 「提取表格并存入
+//! 多维表格」); anything else goes to the daemon AI gateway
+//! (master token, shell-side only) which must return a plan
+//! `{"steps":[...]}` of AgentToolCalls, strictly validated whole
+//! before anything executes. A plan containing write steps
+//! (click/fill/save) asks for ONE confirmation listing every
+//! step, then executes in order with per-step progress events,
+//! stopping at the first failure for retry from that step. A
+//! save step with `from_previous` consumes the extract context
+//! kept host-side and lands in a data fork for review (slice 11),
+//! never directly in main data.
 
 use cef::*;
 use jm_contracts::{AgentToolCall, AgentToolResult};
@@ -44,6 +50,115 @@ struct Pending {
     kind: PendingKind,
     tab_title: String,
     tab_url: String,
+    /// Set when this call is one step of a multi-step plan; the
+    /// observer then advances the chain instead of pushing a
+    /// standalone result.
+    chain_plan_id: Option<u64>,
+}
+
+/// Data captured by an extract step, consumed by a following
+/// `save_to_bitable { from_previous: true }` step. Kept host-side
+/// so page data never round-trips through the model or the page.
+#[derive(Clone, Default)]
+struct ExtractCtx {
+    title: String,
+    url: String,
+    rows: Vec<Vec<String>>,
+    text: String,
+}
+
+struct Chain {
+    id: u64,
+    steps: Vec<AgentToolCall>,
+    index: usize,
+    extract: Option<ExtractCtx>,
+}
+
+fn chain() -> &'static Mutex<Option<Chain>> {
+    static CHAIN: OnceLock<Mutex<Option<Chain>>> = OnceLock::new();
+    CHAIN.get_or_init(|| Mutex::new(None))
+}
+
+/// Extract context retained after a chain ends/fails so a retry
+/// (`resume_from` > 0) can still save what step 1 extracted.
+fn retained_extract() -> &'static Mutex<Option<ExtractCtx>> {
+    static RETAINED: OnceLock<Mutex<Option<ExtractCtx>>> = OnceLock::new();
+    RETAINED.get_or_init(|| Mutex::new(None))
+}
+
+fn next_plan_id() -> u64 {
+    static NEXT: AtomicI32 = AtomicI32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) as u64
+}
+
+/// Push a plan progress event; the sidebar renders/updates one
+/// plan card per `plan_id` (phases: step_start / step_done /
+/// step_failed / done).
+fn push_plan_event(
+    plan_id: u64,
+    phase: &str,
+    index: usize,
+    total: usize,
+    description: &str,
+    extra: serde_json::Value,
+) {
+    let mut data = serde_json::json!({
+        "plan_id": plan_id, "phase": phase, "index": index,
+        "total": total, "description": description,
+    });
+    if let (Some(obj), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    push_result(&AgentToolResult {
+        tool: "plan".to_string(),
+        ok: phase != "step_failed",
+        data,
+        error: String::new(),
+        tab_title: String::new(),
+        tab_url: String::new(),
+    });
+}
+
+/// Assistant narration streamed from the daemon AI gateway
+/// (`/api/ai/chat/stream`): each model delta is posted to the UI
+/// thread as it arrives and appended in the sidebar. The done
+/// frame carries a human summary that replaces the raw streamed
+/// plan JSON. Wire shape: {stream_id, delta, done, source,
+/// summary?}.
+fn post_stream_chunk(stream_id: u64, delta: String, done: bool, summary: Option<String>) {
+    let mut task = StreamTask::new(std::sync::Arc::new(Mutex::new(Some((
+        stream_id, delta, done, summary,
+    )))));
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct StreamTask {
+        chunk: std::sync::Arc<Mutex<Option<(u64, String, bool, Option<String>)>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some((stream_id, delta, done, summary)) =
+                self.chunk.lock().expect("stream mutex").take()
+            {
+                push_result(&AgentToolResult {
+                    tool: "stream".to_string(),
+                    ok: true,
+                    data: serde_json::json!({
+                        "stream_id": stream_id, "delta": delta,
+                        "done": done, "source": "model",
+                        "summary": summary,
+                    }),
+                    error: String::new(),
+                    tab_title: String::new(),
+                    tab_url: String::new(),
+                });
+            }
+        }
+    }
 }
 
 fn pending() -> &'static Mutex<HashMap<i32, Pending>> {
@@ -91,6 +206,10 @@ fn fail(tool: &str, tab_title: &str, tab_url: &str, error: String) {
 /// phrasings never touch the model; unknown ones go to the AI
 /// gateway on a worker thread and come back via a UI task.
 pub fn run_instruction(text: &str) {
+    if let Some(steps) = jm_contracts::parse_agent_plan_instruction(text) {
+        confirm_or_run_plan(steps);
+        return;
+    }
     if let Some(call) = jm_contracts::parse_agent_instruction(text) {
         confirm_or_run(call);
         return;
@@ -110,7 +229,7 @@ pub fn run_instruction(text: &str) {
         .unwrap_or_default();
     let text = text.to_string();
     std::thread::spawn(move || {
-        let result = llm_tool_call(&text, &tab_title, &tab_url);
+        let result = llm_plan(&text, &tab_title, &tab_url);
         post_resolved(result);
     });
 }
@@ -118,47 +237,304 @@ pub fn run_instruction(text: &str) {
 /// Write tools from an instruction need explicit sidebar
 /// confirmation; read tools run immediately.
 fn confirm_or_run(call: AgentToolCall) {
-    if call.is_write() {
+    confirm_or_run_plan(vec![call]);
+}
+
+/// One confirmation covers the whole chain: every step is listed
+/// (write steps marked; a save step notes it lands in a data
+/// fork for review, main data untouched until merged). Read-only
+/// plans run immediately.
+fn confirm_or_run_plan(steps: Vec<AgentToolCall>) {
+    if steps.iter().any(|c| c.is_write()) {
         push_result(&AgentToolResult {
-            tool: "confirm".to_string(),
+            tool: "plan_confirm".to_string(),
             ok: true,
             data: serde_json::json!({
-                "description": call.describe(),
-                "call": serde_json::to_value(&call).unwrap_or(serde_json::Value::Null),
+                "steps": steps.iter().map(|c| serde_json::json!({
+                    "description": c.describe(),
+                    "write": c.is_write(),
+                    "call": serde_json::to_value(c).unwrap_or(serde_json::Value::Null),
+                })).collect::<Vec<_>>(),
             }),
             error: String::new(),
             tab_title: String::new(),
             tab_url: String::new(),
         });
     } else {
-        run(call);
+        run_plan(steps, 0);
+    }
+}
+
+/// Bridge entry: sidebar confirmed a plan, or retries a failed
+/// one from `resume_from`. Steps are re-validated as a plan
+/// before anything runs.
+pub fn run_plan(steps: Vec<AgentToolCall>, resume_from: usize) {
+    let value = serde_json::json!({
+        "steps": steps.iter()
+            .map(|c| serde_json::to_value(c).unwrap_or(serde_json::Value::Null))
+            .collect::<Vec<_>>(),
+    });
+    let steps = match jm_contracts::validate_agent_plan(&value) {
+        Ok(steps) => steps,
+        Err(e) => {
+            fail("plan", "", "", format!("计划不合法，未执行：{e}"));
+            return;
+        }
+    };
+    if resume_from >= steps.len() {
+        fail("plan", "", "", "重试位置超出计划步数".into());
+        return;
+    }
+    let extract = if resume_from > 0 {
+        retained_extract().lock().expect("retained").clone()
+    } else {
+        None
+    };
+    let id = next_plan_id();
+    *chain().lock().expect("chain") = Some(Chain {
+        id,
+        steps,
+        index: resume_from,
+        extract,
+    });
+    execute_step();
+}
+
+fn execute_step() {
+    let (id, index, total, call, extract) = {
+        let guard = chain().lock().expect("chain");
+        let Some(c) = guard.as_ref() else { return };
+        (
+            c.id,
+            c.index,
+            c.steps.len(),
+            c.steps[c.index].clone(),
+            c.extract.clone(),
+        )
+    };
+    push_plan_event(
+        id,
+        "step_start",
+        index,
+        total,
+        &call.describe(),
+        serde_json::Value::Null,
+    );
+    // Resolve save-from-previous against the chain extract ctx.
+    let call = match call {
+        AgentToolCall::SaveToBitable {
+            title,
+            source_url,
+            rows,
+            text,
+            from_previous: true,
+        } => {
+            let Some(ctx) = extract else {
+                fail_step(id, index, total, "上一步没有可保存的提取结果".into());
+                return;
+            };
+            AgentToolCall::SaveToBitable {
+                title: if title.is_empty() {
+                    format!(
+                        "{}（Agent 提取）",
+                        if ctx.title.is_empty() {
+                            "Agent 提取"
+                        } else {
+                            &ctx.title
+                        }
+                    )
+                } else {
+                    title
+                },
+                source_url: if source_url.is_empty() {
+                    ctx.url.clone()
+                } else {
+                    source_url
+                },
+                rows: if rows.is_empty() {
+                    ctx.rows.clone()
+                } else {
+                    rows
+                },
+                text: if text.is_empty() {
+                    ctx.text.clone()
+                } else {
+                    text
+                },
+                from_previous: false,
+            }
+        }
+        other => other,
+    };
+    run_inner(call, Some(id));
+}
+
+fn extract_ctx_from(result: &AgentToolResult) -> Option<ExtractCtx> {
+    let d = &result.data;
+    let title = d
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&result.tab_title)
+        .to_string();
+    let url = d
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&result.tab_url)
+        .to_string();
+    match result.tool.as_str() {
+        "extract_text" => Some(ExtractCtx {
+            title,
+            url,
+            rows: Vec::new(),
+            text: d
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        }),
+        "extract_links" => {
+            let links = d
+                .get("links")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut rows = vec![vec!["文本".to_string(), "链接".to_string()]];
+            for l in links {
+                rows.push(vec![
+                    l.get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    l.get("href")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                ]);
+            }
+            Some(ExtractCtx {
+                title,
+                url,
+                rows,
+                text: String::new(),
+            })
+        }
+        "extract_table" => {
+            let rows = d
+                .get("tables")
+                .and_then(|v| v.as_array())
+                .and_then(|t| t.first())
+                .and_then(|t| t.get("rows"))
+                .and_then(|v| v.as_array())
+                .map(|rows| {
+                    rows.iter()
+                        .map(|r| {
+                            r.as_array()
+                                .map(|cells| {
+                                    cells
+                                        .iter()
+                                        .map(|c| c.as_str().unwrap_or_default().to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ExtractCtx {
+                title,
+                url,
+                rows,
+                text: String::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn complete_step(result: AgentToolResult) {
+    let (id, index, total) = {
+        let mut guard = chain().lock().expect("chain");
+        let Some(c) = guard.as_mut() else { return };
+        if let Some(ctx) = extract_ctx_from(&result) {
+            *retained_extract().lock().expect("retained") = Some(ctx.clone());
+            c.extract = Some(ctx);
+        }
+        let done = (c.id, c.index, c.steps.len());
+        c.index += 1;
+        done
+    };
+    push_plan_event(
+        id,
+        "step_done",
+        index,
+        total,
+        "",
+        serde_json::json!({"result": serde_json::to_value(&result).unwrap_or_default()}),
+    );
+    let finished = {
+        let guard = chain().lock().expect("chain");
+        guard
+            .as_ref()
+            .map(|c| c.index >= c.steps.len())
+            .unwrap_or(true)
+    };
+    if finished {
+        *chain().lock().expect("chain") = None;
+        push_plan_event(id, "done", total, total, "", serde_json::Value::Null);
+    } else {
+        execute_step();
+    }
+}
+
+fn fail_step(id: u64, index: usize, total: usize, error: String) {
+    // Stop the chain here; the sidebar offers retry from this
+    // step (extract ctx retained host-side for a save retry).
+    *chain().lock().expect("chain") = None;
+    push_plan_event(
+        id,
+        "step_failed",
+        index,
+        total,
+        "",
+        serde_json::json!({"error": error}),
+    );
+}
+
+/// Route a finished tool result: chain steps advance the plan,
+/// standalone calls push straight to the sidebar.
+fn route_result(chain_plan_id: Option<u64>, result: AgentToolResult) {
+    match chain_plan_id {
+        Some(_) if result.ok => complete_step(result),
+        Some(id) => {
+            let (index, total) = {
+                let guard = chain().lock().expect("chain");
+                guard
+                    .as_ref()
+                    .map(|c| (c.index, c.steps.len()))
+                    .unwrap_or((0, 0))
+            };
+            let _ = id;
+            fail_step(id, index, total, result.error.clone());
+        }
+        None => {
+            if let Some(ctx) = extract_ctx_from(&result) {
+                *retained_extract().lock().expect("retained") = Some(ctx);
+            }
+            push_result(&result);
+        }
     }
 }
 
 wrap_task! {
     struct ResolvedTask {
-        result: std::sync::Arc<Mutex<Option<Result<AgentToolCall, String>>>>,
+        result: std::sync::Arc<Mutex<Option<Result<Vec<AgentToolCall>, String>>>>,
     }
 
     impl Task {
         fn execute(&self) {
             if let Some(result) = self.result.lock().expect("resolved mutex").take() {
                 match result {
-                    Ok(call) => {
-                        // Visible log of what the model decided,
-                        // before the tool result replaces it.
-                        push_result(&AgentToolResult {
-                            tool: "instruction".to_string(),
-                            ok: true,
-                            data: serde_json::json!({
-                                "message": format!("AI 理解为：{}，执行中…", call.describe()),
-                            }),
-                            error: String::new(),
-                            tab_title: String::new(),
-                            tab_url: String::new(),
-                        });
-                        confirm_or_run(call);
-                    }
+                    Ok(steps) => confirm_or_run_plan(steps),
                     Err(error) => push_result(&AgentToolResult {
                         tool: "instruction".to_string(),
                         ok: false,
@@ -173,12 +549,12 @@ wrap_task! {
     }
 }
 
-fn post_resolved(result: Result<AgentToolCall, String>) {
+fn post_resolved(result: Result<Vec<AgentToolCall>, String>) {
     let mut task = ResolvedTask::new(std::sync::Arc::new(Mutex::new(Some(result))));
     post_task(ThreadId::UI, Some(&mut task));
 }
 
-const LLM_SYSTEM_PROMPT: &str = "你是浏览器 Agent 的指令解析器。把用户指令转换成恰好一个工具调用 JSON 对象，只输出 JSON，不要解释、不要代码块。\n\
+const LLM_SYSTEM_PROMPT: &str = "你是浏览器 Agent 的指令规划器。把用户指令转换成一个多步计划 JSON：{\"steps\":[工具调用,...]}，只输出 JSON，不要解释、不要代码块。单步指令也用 steps 数组（长度 1）。最多 8 步。\n\
 可用工具：\n\
 - {\"tool\":\"extract_text\"} 提取当前页文本\n\
 - {\"tool\":\"extract_links\"} 提取当前页链接\n\
@@ -186,13 +562,15 @@ const LLM_SYSTEM_PROMPT: &str = "你是浏览器 Agent 的指令解析器。把�
 - {\"tool\":\"screenshot\"} 截取当前页\n\
 - {\"tool\":\"click\",\"text\":\"元素可见文本\"} 或 {\"tool\":\"click\",\"selector\":\"CSS选择器\"}\n\
 - {\"tool\":\"fill\",\"selector\":\"CSS选择器\",\"value\":\"要填写的值\"}\n\
-- {\"tool\":\"save_to_bitable\",\"title\":\"标题\",\"rows\":[[\"列1\",\"列2\"]]} 仅当指令本身包含要保存的数据时使用；只是想保存页面内容时改用 extract_table 或 extract_text\n\
+- {\"tool\":\"save_to_bitable\",\"from_previous\":true} 把上一步提取的数据存入多维表格（写入分叉待审查）；保存页面内容时先 extract_table/extract_text 再用这一步，不要把页面数据抄进 rows\n\
+- {\"tool\":\"save_to_bitable\",\"title\":\"标题\",\"rows\":[[\"列1\",\"列2\"]]} 仅当指令本身包含要保存的数据时使用\n\
 如果指令无法用这些工具完成，输出 {\"tool\":\"unsupported\",\"reason\":\"简短原因\"}。";
 
-/// Ask the daemon AI gateway to turn an instruction into a tool
-/// call. Strictly validated; anything malformed is an error and
-/// nothing executes.
-fn llm_tool_call(text: &str, tab_title: &str, tab_url: &str) -> Result<AgentToolCall, String> {
+/// Ask the daemon AI gateway (streaming) to turn an instruction
+/// into a tool plan. Model deltas are pushed to the sidebar as
+/// they arrive; the finished plan is strictly validated and
+/// anything malformed is an error and nothing executes.
+fn llm_plan(text: &str, tab_title: &str, tab_url: &str) -> Result<Vec<AgentToolCall>, String> {
     let Some(token) = daemon::master_token() else {
         return Err(
             "无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），AI 理解不可用。\
@@ -210,30 +588,68 @@ fn llm_tool_call(text: &str, tab_title: &str, tab_url: &str) -> Result<AgentTool
         "temperature": 0.0,
         "max_tokens": 512,
     });
+    let stream_id = next_plan_id();
+    let mut content = String::new();
+    let mut stream_error: Option<String> = None;
     let origin = daemon::origin();
-    let (status, resp_body) =
-        daemon::http_post_json_timeout(&origin, "/api/ai/chat", &token, &body.to_string(), 120)
-            .ok_or_else(|| "daemon 无响应，AI 理解失败".to_string())?;
-    let parsed: serde_json::Value = serde_json::from_str(&resp_body).unwrap_or_default();
-    if status != 200 {
-        let detail = parsed
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or(&resp_body)
-            .to_string();
-        return Err(format!("AI 网关错误（HTTP {status}）：{detail}"));
-    }
-    let content = parsed
-        .get("content")
-        .and_then(|c| c.as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    parse_llm_tool_call(&content)
+    let result = daemon::stream_sse_post(
+        &origin,
+        "/api/ai/chat/stream",
+        &token,
+        &body.to_string(),
+        &mut |event, data| {
+            let v: serde_json::Value = serde_json::from_str(data).unwrap_or_default();
+            match event {
+                "delta" => {
+                    if let Some(d) = v.get("delta").and_then(|d| d.as_str()) {
+                        content.push_str(d);
+                        post_stream_chunk(stream_id, d.to_string(), false, None);
+                    }
+                }
+                "done" => {
+                    if let Some(c) = v.get("content").and_then(|c| c.as_str()) {
+                        content = c.to_string();
+                    }
+                }
+                "error" => {
+                    stream_error = Some(
+                        v.get("error")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("AI 流式响应错误")
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        },
+    );
+    let outcome = match (result, stream_error) {
+        (Err(e), _) => Err(e),
+        (Ok(()), Some(e)) => Err(e),
+        (Ok(()), None) => parse_llm_plan(content.trim()),
+    };
+    // Close the stream bubble: summary replaces raw plan JSON on
+    // success; empty summary removes the bubble on failure (the
+    // error itself is pushed by the resolved task).
+    let summary = match &outcome {
+        Ok(steps) => format!(
+            "AI 规划了 {} 步：{}",
+            steps.len(),
+            steps
+                .iter()
+                .map(|c| c.describe())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        ),
+        Err(_) => String::new(),
+    };
+    post_stream_chunk(stream_id, String::new(), true, Some(summary));
+    outcome
 }
 
-/// Extract + strictly validate the tool-call JSON from model text.
-fn parse_llm_tool_call(content: &str) -> Result<AgentToolCall, String> {
+/// Extract + strictly validate the plan JSON from model text.
+/// A bare single tool-call object is accepted as a 1-step plan.
+fn parse_llm_plan(content: &str) -> Result<Vec<AgentToolCall>, String> {
     let trimmed = content.trim();
     let candidate = trimmed
         .strip_prefix("```json")
@@ -251,7 +667,7 @@ fn parse_llm_tool_call(content: &str) -> Result<AgentToolCall, String> {
         })
         .map_err(|_| {
             format!(
-                "AI 返回的内容不是合法的工具调用 JSON，未执行。原文：{}",
+                "AI 返回的内容不是合法的计划 JSON，未执行。原文：{}",
                 content.chars().take(200).collect::<String>()
             )
         })?;
@@ -265,30 +681,102 @@ fn parse_llm_tool_call(content: &str) -> Result<AgentToolCall, String> {
             jm_contracts::AGENT_SUPPORTED_INSTRUCTIONS.join("、")
         ));
     }
-    jm_contracts::validate_agent_tool_call(&value)
-        .map_err(|e| format!("AI 产出的工具调用不合法，未执行：{e}"))
+    jm_contracts::validate_agent_plan(&value)
+        .map_err(|e| format!("AI 产出的计划不合法，未执行：{e}"))
 }
 
 /// Entry point from the bridge. Runs on the UI thread.
 pub fn run(call: AgentToolCall) {
+    run_inner(call, None);
+}
+
+fn run_inner(call: AgentToolCall, chain_plan_id: Option<u64>) {
     let tool = call.name().to_string();
     if let AgentToolCall::SaveToBitable {
         title,
         source_url,
         rows,
         text,
+        from_previous,
     } = call
     {
-        save_to_bitable(&title, &source_url, &rows, &text);
+        // Standalone from_previous (sidebar save button after a
+        // chain extract) resolves against the retained ctx.
+        let (title, source_url, rows, text) = if from_previous {
+            match retained_extract().lock().expect("retained").clone() {
+                Some(ctx) => (
+                    if title.is_empty() {
+                        format!("{}（Agent 提取）", ctx.title)
+                    } else {
+                        title
+                    },
+                    if source_url.is_empty() {
+                        ctx.url
+                    } else {
+                        source_url
+                    },
+                    if rows.is_empty() { ctx.rows } else { rows },
+                    if text.is_empty() { ctx.text } else { text },
+                ),
+                None => {
+                    route_result(
+                        chain_plan_id,
+                        AgentToolResult {
+                            tool,
+                            ok: false,
+                            data: serde_json::Value::Null,
+                            error: "没有可保存的提取结果，请先提取".into(),
+                            tab_title: title,
+                            tab_url: source_url,
+                        },
+                    );
+                    return;
+                }
+            }
+        } else {
+            (title, source_url, rows, text)
+        };
+        let result = match save_to_bitable(&title, &source_url, &rows, &text) {
+            Ok(data) => AgentToolResult {
+                tool,
+                ok: true,
+                data,
+                error: String::new(),
+                tab_title: title,
+                tab_url: source_url,
+            },
+            Err(error) => AgentToolResult {
+                tool,
+                ok: false,
+                data: serde_json::Value::Null,
+                error,
+                tab_title: title,
+                tab_url: source_url,
+            },
+        };
+        route_result(chain_plan_id, result);
         return;
     }
 
+    let fail_here = |tool: &str, title: &str, url: &str, error: String| {
+        route_result(
+            chain_plan_id,
+            AgentToolResult {
+                tool: tool.to_string(),
+                ok: false,
+                data: serde_json::Value::Null,
+                error,
+                tab_title: title.to_string(),
+                tab_url: url.to_string(),
+            },
+        );
+    };
     let Some((tab_id, tab_title, tab_url, browser)) = crate::active_tab_snapshot() else {
-        fail(&tool, "", "", "没有活动标签页".into());
+        fail_here(&tool, "", "", "没有活动标签页".into());
         return;
     };
     if tab_url.starts_with("base://") {
-        fail(
+        fail_here(
             &tool,
             &tab_title,
             &tab_url,
@@ -297,7 +785,7 @@ pub fn run(call: AgentToolCall) {
         return;
     }
     let Some(host) = browser.host() else {
-        fail(&tool, &tab_title, &tab_url, "标签页尚未就绪".into());
+        fail_here(&tool, &tab_title, &tab_url, "标签页尚未就绪".into());
         return;
     };
 
@@ -342,6 +830,7 @@ pub fn run(call: AgentToolCall) {
             kind,
             tab_title: tab_title.clone(),
             tab_url: tab_url.clone(),
+            chain_plan_id,
         },
     );
     let mut params = params;
@@ -352,7 +841,7 @@ pub fn run(call: AgentToolCall) {
     );
     if sent == 0 {
         pending().lock().expect("agent pending").remove(&message_id);
-        fail(&tool, &tab_title, &tab_url, "CDP 方法发送失败".into());
+        fail_here(&tool, &tab_title, &tab_url, "CDP 方法发送失败".into());
     }
 }
 
@@ -428,7 +917,11 @@ wrap_dev_tools_message_observer! {
             let parsed: serde_json::Value =
                 serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
             if success == 0 {
-                fail(&p.tool, &p.tab_title, &p.tab_url, format!("CDP 执行失败: {raw}"));
+                route_result(p.chain_plan_id, AgentToolResult {
+                    tool: p.tool, ok: false, data: serde_json::Value::Null,
+                    error: format!("CDP 执行失败: {raw}"),
+                    tab_title: p.tab_title, tab_url: p.tab_url,
+                });
                 return;
             }
             match p.kind {
@@ -438,10 +931,14 @@ wrap_dev_tools_message_observer! {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
                     if data.is_empty() {
-                        fail(&p.tool, &p.tab_title, &p.tab_url, "截图结果为空".into());
+                        route_result(p.chain_plan_id, AgentToolResult {
+                            tool: p.tool, ok: false, data: serde_json::Value::Null,
+                            error: "截图结果为空".into(),
+                            tab_title: p.tab_title, tab_url: p.tab_url,
+                        });
                         return;
                     }
-                    push_result(&AgentToolResult {
+                    route_result(p.chain_plan_id, AgentToolResult {
                         tool: p.tool,
                         ok: true,
                         data: serde_json::json!({
@@ -460,7 +957,10 @@ wrap_dev_tools_message_observer! {
                             .and_then(|d| d.as_str())
                             .unwrap_or("页面脚本执行异常")
                             .to_string();
-                        fail(&p.tool, &p.tab_title, &p.tab_url, msg);
+                        route_result(p.chain_plan_id, AgentToolResult {
+                            tool: p.tool, ok: false, data: serde_json::Value::Null,
+                            error: msg, tab_title: p.tab_title, tab_url: p.tab_url,
+                        });
                         return;
                     }
                     let value = parsed
@@ -475,10 +975,13 @@ wrap_dev_tools_message_observer! {
                             .and_then(|e| e.as_str())
                             .unwrap_or("未找到元素")
                             .to_string();
-                        fail(&p.tool, &p.tab_title, &p.tab_url, msg);
+                        route_result(p.chain_plan_id, AgentToolResult {
+                            tool: p.tool, ok: false, data: serde_json::Value::Null,
+                            error: msg, tab_title: p.tab_title, tab_url: p.tab_url,
+                        });
                         return;
                     }
-                    push_result(&AgentToolResult {
+                    route_result(p.chain_plan_id, AgentToolResult {
                         tool: p.tool,
                         ok: true,
                         data: value,
@@ -627,57 +1130,54 @@ fn build_base_document(
     (doc, record_count)
 }
 
-fn save_to_bitable(title: &str, source_url: &str, rows: &[Vec<String>], text: &str) {
-    let tool = "save_to_bitable";
+fn save_to_bitable(
+    title: &str,
+    source_url: &str,
+    rows: &[Vec<String>],
+    text: &str,
+) -> Result<serde_json::Value, String> {
     if rows.is_empty() && text.trim().is_empty() {
-        fail(
-            tool,
-            title,
-            source_url,
-            "没有可保存的内容，请先提取表格或文本".into(),
-        );
-        return;
+        return Err("没有可保存的内容，请先提取表格或文本".into());
     }
     let Some(token) = daemon::master_token() else {
-        fail(
-            tool,
-            title,
-            source_url,
-            "无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），未保存".into(),
-        );
-        return;
+        return Err("无法取得 daemon 主令牌（远程 daemon 需设置 JM_MASTER_TOKEN），未保存".into());
     };
     let (doc, record_count) = build_base_document(title, source_url, rows, text);
     let base_id = doc["id"].as_str().unwrap_or_default().to_string();
     let base_title = doc["title"].as_str().unwrap_or_default().to_string();
     let origin = daemon::origin();
+    // Agent writes go through a data fork: main data is untouched
+    // until the user reviews the diff and merges in Console
+    // （分叉审查）; a merged fork can be undone per document.
+    let fork_req = serde_json::json!({
+        "project": "bitable",
+        "title": format!("Agent 存入多维表格「{base_title}」"),
+        "op": "doc_put",
+        "collection": "bases",
+        "id": base_id,
+        "document": doc,
+    });
     match daemon::http_post_json(
         &origin,
-        "/api/projects/bitable/collections/bases",
+        "/api/forks/agent-write",
         &token,
-        &doc.to_string(),
+        &fork_req.to_string(),
     ) {
-        Some((status, _)) if status == 200 || status == 201 => {
-            push_result(&AgentToolResult {
-                tool: tool.to_string(),
-                ok: true,
-                data: serde_json::json!({
-                    "base_id": base_id,
-                    "title": base_title,
-                    "records": record_count,
-                }),
-                error: String::new(),
-                tab_title: title.to_string(),
-                tab_url: source_url.to_string(),
-            });
+        Some((status, body)) if status == 200 || status == 201 => {
+            let fork_id = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["fork_id"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            Ok(serde_json::json!({
+                "base_id": base_id,
+                "title": base_title,
+                "records": record_count,
+                "fork_id": fork_id,
+                "pending_review": true,
+            }))
         }
-        Some((status, body)) => fail(
-            tool,
-            title,
-            source_url,
-            format!("daemon 写入失败（HTTP {status}）：{body}"),
-        ),
-        None => fail(tool, title, source_url, "daemon 无响应，未保存".into()),
+        Some((status, body)) => Err(format!("daemon 写入失败（HTTP {status}）：{body}")),
+        None => Err("daemon 无响应，未保存".into()),
     }
 }
 
@@ -701,20 +1201,33 @@ mod tests {
     }
 
     #[test]
-    fn llm_tool_call_parsing_is_strict() {
+    fn llm_plan_parsing_is_strict() {
+        // Bare single call = 1-step plan; steps array = chain.
+        assert_eq!(
+            parse_llm_plan(r#"{"tool":"extract_table"}"#).unwrap().len(),
+            1
+        );
+        let plan = parse_llm_plan(
+            r#"{"steps":[{"tool":"extract_table"},{"tool":"save_to_bitable","from_previous":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert!(plan[1].is_write());
         assert!(matches!(
-            parse_llm_tool_call(r#"{"tool":"extract_table"}"#).unwrap(),
-            AgentToolCall::ExtractTable
-        ));
-        assert!(matches!(
-            parse_llm_tool_call("```json\n{\"tool\":\"click\",\"text\":\"登录\"}\n```").unwrap(),
+            parse_llm_plan("```json\n{\"steps\":[{\"tool\":\"click\",\"text\":\"登录\"}]}\n```")
+                .unwrap()[0],
             AgentToolCall::Click { .. }
         ));
-        // Illegal tool, prose, and unsupported are all refused.
-        assert!(parse_llm_tool_call(r#"{"tool":"run_shell","cmd":"id"}"#).is_err());
-        assert!(parse_llm_tool_call("好的，我来帮你提取表格").is_err());
-        assert!(parse_llm_tool_call(r#"{"tool":"unsupported","reason":"不能订票"}"#).is_err());
-        assert!(parse_llm_tool_call(r##"{"tool":"fill","selector":"#a"}"##).is_err());
+        // Illegal tool anywhere, prose, unsupported, empty and
+        // oversized plans are all refused whole.
+        assert!(parse_llm_plan(r#"{"tool":"run_shell","cmd":"id"}"#).is_err());
+        assert!(
+            parse_llm_plan(r#"{"steps":[{"tool":"extract_table"},{"tool":"run_shell"}]}"#).is_err()
+        );
+        assert!(parse_llm_plan("好的，我来帮你提取表格").is_err());
+        assert!(parse_llm_plan(r#"{"tool":"unsupported","reason":"不能订票"}"#).is_err());
+        assert!(parse_llm_plan(r##"{"tool":"fill","selector":"#a"}"##).is_err());
+        assert!(parse_llm_plan(r#"{"steps":[]}"#).is_err());
     }
 
     #[test]

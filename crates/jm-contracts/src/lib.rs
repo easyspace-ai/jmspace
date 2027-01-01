@@ -25,8 +25,7 @@ pub fn default_data_dir() -> std::path::PathBuf {
     }
     #[cfg(target_os = "macos")]
     if let Ok(home) = std::env::var("HOME") {
-        return std::path::PathBuf::from(home)
-            .join("Library/Application Support/jmspace");
+        return std::path::PathBuf::from(home).join("Library/Application Support/jmspace");
     }
     #[cfg(windows)]
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -97,16 +96,45 @@ pub struct AppManifest {
     #[serde(default, rename = "static")]
     pub static_app: bool,
     /// Where the app came from: "" / "builtin" (shipped in the repo
-    /// apps dir), "user" (installed into the data dir), "ai"
-    /// (AI-generated, saved after user confirmation). AI apps are
-    /// served with a restrictive CSP and may be revised/rolled back.
+    /// apps dir), "user" (local import), "ai" (AI-generated),
+    /// "store" (curated catalog), "url" (https zip), "github"
+    /// (repository zipball). AI apps are served with a restrictive
+    /// CSP and may be revised/rolled back.
     #[serde(default)]
     pub source: String,
+    /// Human-readable install origin detail (catalog id, download
+    /// URL, owner/repo@ref). Set by the daemon at install time from
+    /// the actual fetch, never trusted from the package itself.
+    #[serde(default)]
+    pub origin: String,
+    /// End-user auth gate: when true, the data API (kv /
+    /// collections / files / fn / ai) additionally requires a
+    /// valid per-project user session (see daemon auth.rs) on top
+    /// of the app capability token. Default false so the local
+    /// desktop base is undisturbed; server deployments turn it on
+    /// here or per project in the Console (Console setting wins).
+    #[serde(default)]
+    pub require_auth: bool,
+    /// Named AI model profiles (daemon ai.json `profiles`) this
+    /// app may select via `profile` in AI chat calls, on top of
+    /// the default profile which `ai.chat` alone always allows.
+    /// Empty = default profile only, so an app cannot silently
+    /// switch to a pricier model the user configured.
+    #[serde(default)]
+    pub ai_profiles: Vec<String>,
+    /// Function route prefixes reachable without a capability
+    /// token (e.g. ["inbound/"] for webhook receivers). The
+    /// handler itself must authenticate the caller (bitable's
+    /// inbound route checks a per-base token); the daemon only
+    /// waives the app-token gate for these prefixes, capability
+    /// APIs inside still re-check manifest permissions.
+    #[serde(default)]
+    pub public_functions: Vec<String>,
 }
 
 /// One manifest-declared scheduled job. Exactly one of `cron`
-/// (standard 5-field expression, evaluated in UTC) or
-/// `interval_secs` must be set.
+/// (standard 5-field expression, evaluated in `timezone` wall
+/// time) or `interval_secs` must be set.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ManifestSchedule {
     /// Stable name within the app; also the sync key.
@@ -118,6 +146,20 @@ pub struct ManifestSchedule {
     pub cron: Option<String>,
     #[serde(default)]
     pub interval_secs: Option<u64>,
+    /// IANA timezone for cron (e.g. "Asia/Shanghai"). Omitted =
+    /// daemon system timezone (JM_TIMEZONE env wins over the OS).
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Extra attempts after a failed run (0..=10, default 0).
+    #[serde(default)]
+    pub max_retries: u32,
+    /// First retry delay in seconds; doubles per attempt
+    /// (exponential backoff, capped at 3600). Default 30.
+    #[serde(default)]
+    pub retry_backoff_secs: Option<u64>,
+    /// Per-attempt timeout in seconds (1..=3600, default 300).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     /// Kind-specific parameters. Function jobs:
     /// `{"function": "<base.schedule handler name>", "payload": ...}`.
     /// Crawl jobs: `{"url": ..., "collection": ..., ...}`.
@@ -156,6 +198,9 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "ai.chat",
     "functions",
     "tasks",
+    "data.backup",
+    "webhooks",
+    "mail.send",
 ];
 
 /// Permissions an AI-generated app may declare. Generated apps are
@@ -189,9 +234,13 @@ pub struct AppInfo {
     /// own origin so apps cannot read each other's injected
     /// capability token or storage.
     pub entry_url: String,
-    /// Manifest source: "builtin" | "user" | "ai".
+    /// Manifest source: "builtin" | "user" | "ai" | "store" |
+    /// "url" | "github" | "mcp".
     #[serde(default)]
     pub source: String,
+    /// Install origin detail (see AppManifest::origin).
+    #[serde(default)]
+    pub origin: String,
     /// Hosts backend functions/crawl jobs may reach (approval UI
     /// shows these alongside permissions).
     #[serde(default)]
@@ -208,6 +257,17 @@ pub struct AppInfo {
     /// "approved" | "partial" | "pending".
     #[serde(default)]
     pub approval_state: String,
+    /// Effective end-user auth gate for this app's project
+    /// (Console per-project setting overrides the manifest flag).
+    #[serde(default)]
+    pub require_auth: bool,
+    /// Named AI model profiles (daemon ai.json `profiles`) this
+    /// app may select via `profile` in AI chat calls, on top of
+    /// the default profile which `ai.chat` alone always allows.
+    /// Empty = default profile only, so an app cannot silently
+    /// switch to a pricier model the user configured.
+    #[serde(default)]
+    pub ai_profiles: Vec<String>,
 }
 
 /// `POST /api/apps/import` (master only): install a user app from
@@ -282,6 +342,17 @@ pub enum BridgeCommand {
     /// (strictly validated by `validate_agent_tool_call`).
     AgentInstruction {
         text: String,
+    },
+    /// Sidebar confirmed a multi-step plan (or retries it from
+    /// `resume_from` after a failed step). Steps are re-validated
+    /// host-side before anything runs; the host executes them in
+    /// order, pushing `plan` progress events into the sidebar and
+    /// stopping at the first failure so the user can retry that
+    /// step. Write steps were confirmed once for the whole chain.
+    AgentPlanRun {
+        steps: Vec<AgentToolCall>,
+        #[serde(default)]
+        resume_from: usize,
     },
     /// Ask the AI to generate a new app (or revise an AI app when
     /// `revise_app_id` is set). The shell calls the daemon's
@@ -380,7 +451,130 @@ pub enum BridgeCommand {
         path: String,
         #[serde(default)]
         body: Option<serde_json::Value>,
+        /// End-user session token obtained via `base.auth.login`
+        /// in the Playground, forwarded as `X-JM-User-Session` so
+        /// require_auth projects can be exercised. Held only in
+        /// the playground page closure, never persisted.
+        #[serde(default)]
+        user_session: Option<String>,
     },
+    /// Playground realtime subscription: host opens the daemon
+    /// SSE stream with the project's capability token and pushes
+    /// frames via `window.__basePlaygroundOnEvent` ({id, event,
+    /// data}). Reconnects with Last-Event-ID until unsubscribed.
+    PlaygroundSubscribe {
+        id: u64,
+        project: String,
+        #[serde(default)]
+        collections: Option<Vec<String>>,
+        #[serde(default)]
+        user_session: Option<String>,
+    },
+    PlaygroundUnsubscribe {
+        id: u64,
+    },
+    /// Chrome address bar typed: host replies with history +
+    /// bookmark suggestions via `window.__baseShellOnSuggest`.
+    /// Chrome view only — web pages and other base:// pages
+    /// cannot read browsing history through the bridge.
+    Suggest {
+        query: String,
+    },
+    /// Chrome star button / Ctrl+D: toggle a bookmark for the
+    /// active tab. Chrome view (or internal shortcut) only.
+    ToggleBookmark,
+    /// Chrome asks to grow/shrink its view so the suggestion
+    /// dropdown has room. Chrome view only.
+    ChromeExpanded {
+        expanded: bool,
+        #[serde(default)]
+        rows: u32,
+    },
+    /// Store page (base://store) snapshot request. Only that page.
+    RefreshStore,
+    /// Store page install: kind "catalog" (id), "url" (url =
+    /// https zip), "github" (repo = owner/repo[@ref] or URL).
+    /// Host forwards to daemon master-only /api/store/install;
+    /// the app lands unapproved like every other install path.
+    StoreInstall {
+        kind: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        repo: String,
+    },
+    /// History page (base://history) snapshot request / edits.
+    /// Only that page may send these.
+    RefreshHistory,
+    DeleteHistory {
+        url: String,
+    },
+    ClearHistory,
+    /// Bookmarks page (base://bookmarks) snapshot request /
+    /// edits. Only that page may send these.
+    RefreshBookmarks,
+    AddBookmark {
+        url: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        folder: String,
+    },
+    UpdateBookmark {
+        id: String,
+        #[serde(default)]
+        title: String,
+        url: String,
+        #[serde(default)]
+        folder: String,
+    },
+    DeleteBookmark {
+        id: String,
+    },
+    /// Chrome find bar: run CEF find on the active tab.
+    /// `find_next=false` starts a new search (typing), true
+    /// jumps to the next/previous match. Chrome view (or the
+    /// internal Ctrl/Cmd+F shortcut) only — web pages cannot
+    /// drive find or read match counts.
+    FindInPage {
+        text: String,
+        #[serde(default = "default_true")]
+        forward: bool,
+        #[serde(default)]
+        find_next: bool,
+    },
+    /// Chrome find bar closed (Esc / close button): stop
+    /// finding and clear the selection highlight.
+    StopFind,
+    /// Chrome find bar opened/closed: host grows/shrinks the
+    /// chrome view to make room. Chrome view only.
+    FindBar {
+        open: bool,
+    },
+    /// Zoom the active tab: "in" | "out" | "reset". Remembered
+    /// per site host. Chrome view / internal shortcut only.
+    Zoom {
+        action: String,
+    },
+    /// Downloads page (base://downloads) snapshot request /
+    /// edits. Only that page may send these; open/reveal act on
+    /// the host-side record path, never a page-supplied path.
+    RefreshDownloads,
+    CancelDownload {
+        id: u64,
+    },
+    OpenDownload {
+        id: u64,
+    },
+    RevealDownload {
+        id: u64,
+    },
+    DeleteDownload {
+        id: u64,
+    },
+    ClearDownloads,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -440,6 +634,13 @@ pub enum AgentToolCall {
         /// Plain text when saving extracted text/links.
         #[serde(default)]
         text: String,
+        /// Plan step: save the rows/text produced by the previous
+        /// extract step in the same chain (host keeps that context;
+        /// the model never has to echo page data back). When true,
+        /// `rows`/`text` may be empty and title/source default to
+        /// the extracted page.
+        #[serde(default)]
+        from_previous: bool,
     },
 }
 
@@ -486,9 +687,15 @@ impl AgentToolCall {
                 format!("填写 {selector} 为「{value}」")
             }
             AgentToolCall::SaveToBitable {
-                title, rows, text, ..
+                title,
+                rows,
+                text,
+                from_previous,
+                ..
             } => {
-                if rows.is_empty() {
+                if *from_previous {
+                    "把上一步提取的数据存入多维表格（写入分叉，待审查合并）".into()
+                } else if rows.is_empty() {
                     format!(
                         "把提取文本存入多维表格「{title}」（{} 字）",
                         text.chars().count()
@@ -517,7 +724,14 @@ pub fn validate_agent_tool_call(v: &serde_json::Value) -> Result<AgentToolCall, 
         "extract_text" | "extract_links" | "extract_table" | "screenshot" => &["tool"],
         "click" => &["tool", "selector", "text"],
         "fill" => &["tool", "selector", "value"],
-        "save_to_bitable" => &["tool", "title", "source_url", "rows", "text"],
+        "save_to_bitable" => &[
+            "tool",
+            "title",
+            "source_url",
+            "rows",
+            "text",
+            "from_previous",
+        ],
         other => return Err(format!("未知工具「{other}」")),
     };
     for key in obj.keys() {
@@ -594,11 +808,23 @@ pub fn validate_agent_tool_call(v: &serde_json::Value) -> Result<AgentToolCall, 
                 }
                 Some(_) => return Err("rows 必须是数组".into()),
             };
+            let from_previous = match obj.get("from_previous") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(_) => return Err("字段 from_previous 必须是布尔".into()),
+            };
             Ok(AgentToolCall::SaveToBitable {
-                title: req_str("title", 200)?,
+                // from_previous steps may omit the title; the host
+                // fills it from the extracted page.
+                title: if from_previous {
+                    opt_str("title", 200)?.unwrap_or_default()
+                } else {
+                    req_str("title", 200)?
+                },
                 source_url: opt_str("source_url", 2000)?.unwrap_or_default(),
                 rows,
                 text: opt_str("text", 50000)?.unwrap_or_default(),
+                from_previous,
             })
         }
         _ => unreachable!(),
@@ -631,9 +857,75 @@ pub const AGENT_SUPPORTED_INSTRUCTIONS: &[&str] = &[
     "截图",
     "点击 <元素文本>",
     "填写 <选择器> <值>",
-    "存入多维表格（先提取表格/文本，再点保存按钮）",
+    "提取表格并存入多维表格（多步计划，一次确认）",
     "帮我做一个 <应用>（AI 生成 APP，预览确认后保存）",
 ];
+
+/// Max steps in one Agent plan; longer chains are refused whole.
+pub const AGENT_PLAN_MAX_STEPS: usize = 8;
+
+/// Strict validation of an untrusted multi-step plan (LLM output
+/// `{"steps":[...]}` or a bare step array). Every step goes
+/// through `validate_agent_tool_call`; one bad step refuses the
+/// whole plan — nothing executes partially on a malformed plan.
+/// A single tool-call object is accepted as a one-step plan.
+pub fn validate_agent_plan(v: &serde_json::Value) -> Result<Vec<AgentToolCall>, String> {
+    let steps = match v {
+        serde_json::Value::Array(a) => a.clone(),
+        serde_json::Value::Object(o) if o.contains_key("steps") => {
+            for key in o.keys() {
+                if key != "steps" && key != "summary" {
+                    return Err(format!("计划不接受字段「{key}」"));
+                }
+            }
+            o.get("steps")
+                .and_then(|s| s.as_array())
+                .cloned()
+                .ok_or_else(|| "计划 steps 必须是数组".to_string())?
+        }
+        serde_json::Value::Object(_) => vec![v.clone()],
+        _ => return Err("计划必须是 {\"steps\":[...]} 或工具调用对象".into()),
+    };
+    if steps.is_empty() {
+        return Err("计划至少需要一步".into());
+    }
+    if steps.len() > AGENT_PLAN_MAX_STEPS {
+        return Err(format!("计划步数过多（上限 {AGENT_PLAN_MAX_STEPS}）"));
+    }
+    steps.iter().map(validate_agent_tool_call).collect()
+}
+
+/// Deterministic multi-step phrasings, e.g. 「提取表格并存入多维
+/// 表格」. Returns None when the text is not a known chain.
+pub fn parse_agent_plan_instruction(text: &str) -> Option<Vec<AgentToolCall>> {
+    let t = text.trim();
+    let save = AgentToolCall::SaveToBitable {
+        title: String::new(),
+        source_url: String::new(),
+        rows: Vec::new(),
+        text: String::new(),
+        from_previous: true,
+    };
+    let wants_save = t.contains("存入多维表格")
+        || t.contains("存到多维表格")
+        || t.contains("保存到多维表格")
+        || t.contains("存入表格");
+    if !wants_save {
+        return None;
+    }
+    // Require an extract verb: 「存入多维表格」 alone contains
+    // 表格 and must fall through to the LLM planner instead.
+    if t.contains("提取表格") || t.contains("抓表格") || t.contains("抓取表格") {
+        return Some(vec![AgentToolCall::ExtractTable, save]);
+    }
+    if t.contains("提取链接") || t.contains("抓链接") {
+        return Some(vec![AgentToolCall::ExtractLinks, save]);
+    }
+    if t.contains("提取文本") || t.contains("提取文字") {
+        return Some(vec![AgentToolCall::ExtractText, save]);
+    }
+    None
+}
 
 /// Deterministic instruction -> tool call parser (slice 2 stand-in
 /// for the LLM). Returns None for anything unrecognized.
@@ -784,6 +1076,10 @@ pub struct FileResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,
+    /// Machine-readable error code when the client must react
+    /// programmatically (e.g. "auth_required" -> show login).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +1102,28 @@ pub struct AiChatRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Named model profile to use instead of the default. Apps
+    /// may only pick profiles their manifest lists in
+    /// `ai_profiles` (the default profile needs no listing).
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// One named model profile in the AI config form. In requests an
+/// empty `api_key` keeps the previously saved key for that
+/// profile; in responses the key is never echoed, only
+/// `has_api_key`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AiProfileConfig {
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub has_api_key: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -823,6 +1141,13 @@ pub struct AiStatusResponse {
     pub base_url_origin: Option<String>,
     pub has_api_key: bool,
     pub provider_hint: String,
+    /// Name of the default profile ("default" for the legacy
+    /// top-level config / env override).
+    #[serde(default)]
+    pub default_profile: String,
+    /// All configured profile names (default first).
+    #[serde(default)]
+    pub profiles: Vec<String>,
 }
 
 /// `POST /api/ai/config` (master only, driven by the launcher
@@ -834,6 +1159,14 @@ pub struct AiConfigRequest {
     pub model: String,
     #[serde(default)]
     pub api_key: String,
+    /// Extra named profiles beyond the top-level (default) one.
+    /// `None` leaves saved profiles untouched (legacy clients);
+    /// `Some(vec![])` clears them.
+    #[serde(default)]
+    pub profiles: Option<Vec<AiProfileConfig>>,
+    /// Which profile is the default ("default" = top-level).
+    #[serde(default)]
+    pub default_profile: Option<String>,
 }
 
 /// `GET/POST /api/ai/config` (master only). Carries the saved
@@ -847,20 +1180,34 @@ pub struct AiConfigResponse {
     pub model: String,
     pub has_api_key: bool,
     pub env_override: bool,
+    /// Extra named profiles (keys never echoed).
+    #[serde(default)]
+    pub profiles: Vec<AiProfileConfig>,
+    #[serde(default)]
+    pub default_profile: String,
 }
 
 // ---------------------------------------------------------------------------
 // Task engine: scheduled jobs + run history (daemon system store)
 // ---------------------------------------------------------------------------
 
-/// Job schedule: exactly one of `cron` (5-field, UTC) or
-/// `interval_secs` (>= 1).
+/// Job schedule: exactly one of `cron` (5-field, evaluated in
+/// `timezone` wall time) or `interval_secs` (>= 1).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JobSchedule {
     #[serde(default)]
     pub cron: Option<String>,
     #[serde(default)]
     pub interval_secs: Option<u64>,
+    /// IANA timezone name for cron evaluation. On create, omitted
+    /// resolves to the daemon system timezone and is stored
+    /// explicitly; jobs created before timezone support keep
+    /// their legacy UTC evaluation. Ignored for interval jobs.
+    /// DST: a wall time that does not exist (spring forward) is
+    /// skipped that day; an ambiguous wall time (fall back) fires
+    /// once, at its first occurrence.
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 /// `POST /api/projects/{project}/jobs`. Creating jobs requires the
@@ -877,10 +1224,50 @@ pub struct JobCreateRequest {
     pub params: serde_json::Value,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Extra attempts after a failed run (0..=10, default 0).
+    /// Each attempt is its own run record (`attempt` 1-based).
+    #[serde(default)]
+    pub max_retries: u32,
+    /// First retry delay seconds, doubling per attempt
+    /// (1..=3600, default 30, delay capped at 3600).
+    #[serde(default)]
+    pub retry_backoff_secs: Option<u64>,
+    /// Per-attempt timeout seconds (1..=3600, default 300). A
+    /// timed-out attempt is recorded failed; see daemon docs for
+    /// the not-forcibly-killed caveat.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// `PUT /api/projects/{project}/jobs/{id}`: partial update; every
+/// field optional, omitted = unchanged. Manifest-synced jobs only
+/// accept `enabled` (the manifest owns the rest).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JobUpdateRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub schedule: Option<JobSchedule>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub retry_backoff_secs: Option<u64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_attempt() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -892,7 +1279,16 @@ pub struct JobInfo {
     pub schedule: JobSchedule,
     pub params: serde_json::Value,
     pub enabled: bool,
-    /// "api" (created via REST) or "manifest" (synced declaration).
+    /// Extra attempts after a failed run.
+    #[serde(default)]
+    pub max_retries: u32,
+    /// First retry delay seconds (doubles per attempt).
+    #[serde(default)]
+    pub retry_backoff_secs: u64,
+    /// Per-attempt timeout seconds.
+    #[serde(default)]
+    pub timeout_secs: u64,
+    /// "api" / "mcp" / "console" (created) or "manifest" (synced).
     pub source: String,
     /// Unix seconds; null when disabled.
     pub next_run_at: Option<i64>,
@@ -914,6 +1310,9 @@ pub struct JobRunInfo {
     pub project: String,
     /// "schedule" or "manual".
     pub trigger: String,
+    /// 1-based attempt number within one firing (retries > 1).
+    #[serde(default = "default_attempt")]
+    pub attempt: u32,
     /// "running" | "succeeded" | "failed".
     pub status: String,
     pub started_at: i64,
@@ -942,8 +1341,16 @@ pub const PLAYGROUND_PROJECT: &str = "playground";
 /// Permissions granted to the playground sandbox project. No
 /// `functions`: there is no functions/ code behind it; calling
 /// `/fn/...` requires selecting the app that owns the functions.
-pub const PLAYGROUND_PERMISSIONS: &[&str] =
-    &["data.kv", "data.collections", "files", "ai.chat", "tasks"];
+pub const PLAYGROUND_PERMISSIONS: &[&str] = &[
+    "data.kv",
+    "data.collections",
+    "files",
+    "ai.chat",
+    "tasks",
+    "webhooks",
+    "mail.send",
+    "data.backup",
+];
 
 /// `POST /api/playground/token` (master only): resolve the
 /// capability token + approved permissions for one project
@@ -985,6 +1392,21 @@ mod tests {
         assert!(!valid_project_id("../etc"));
         assert!(!valid_project_id(""));
         assert!(!valid_project_id("a/b"));
+    }
+
+    #[test]
+    fn known_permissions_have_no_duplicates() {
+        // Regression: "data.backup" was listed twice, which made
+        // Console/API-key scope pickers show it twice.
+        let mut seen = std::collections::HashSet::new();
+        for p in KNOWN_PERMISSIONS {
+            assert!(seen.insert(p), "duplicate permission {p}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for p in PLAYGROUND_PERMISSIONS {
+            assert!(seen.insert(p), "duplicate playground permission {p}");
+            assert!(KNOWN_PERMISSIONS.contains(p), "unknown permission {p}");
+        }
     }
 
     #[test]
@@ -1055,6 +1477,37 @@ mod tests {
             );
         }
         assert!(permission_granted(&["ai".into()], "ai.chat"));
+    }
+
+    #[test]
+    fn agent_plan_validation_and_parse() {
+        let plan = validate_agent_plan(&serde_json::json!({
+            "steps": [
+                {"tool": "extract_table"},
+                {"tool": "save_to_bitable", "from_previous": true}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+        // One bad step refuses the whole plan.
+        assert!(
+            validate_agent_plan(&serde_json::json!({
+                "steps": [{"tool": "extract_table"}, {"tool": "run_shell"}]
+            }))
+            .is_err()
+        );
+        assert!(validate_agent_plan(&serde_json::json!({"steps": []})).is_err());
+        let too_many = serde_json::json!({
+            "steps": vec![serde_json::json!({"tool": "screenshot"}); 9]
+        });
+        assert!(validate_agent_plan(&too_many).is_err());
+        // Deterministic chain phrasings.
+        let steps = parse_agent_plan_instruction("提取表格并存入多维表格").unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(matches!(steps[0], AgentToolCall::ExtractTable));
+        assert!(parse_agent_plan_instruction("提取表格").is_none());
+        // No extract verb -> LLM planner decides, not deterministic.
+        assert!(parse_agent_plan_instruction("把这页数据存入多维表格").is_none());
     }
 
     #[test]

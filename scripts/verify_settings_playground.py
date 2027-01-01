@@ -146,6 +146,9 @@ def phase1():
     check("数据目录" in body and DATA_DIR in body, "settings shows data dir")
     for name in ["笔记", "多维表格", "待办"]:
         check(name in body, f"settings app list has {name}")
+    wait_for("settings job list",
+             lambda: "stats-snapshot" in text_of("base://settings"))
+    body = text_of("base://settings")
     check("stats-snapshot" in body, "settings job list has stats-snapshot")
     check("每 1 小时" in body, "settings job schedule rendered")
 
@@ -181,10 +184,52 @@ def phase1():
     run_example("collections", ["已成交", "删除李四后剩余: 1"])
     run_example("files", ["下载内容:", "你好，jmspace Playground"])
     run_example("ai", ["模型回复:"])
+    # Table rendering: collections list rendered as table, toggle to JSON.
+    tbl = ev("base://playground",
+             "document.querySelectorAll('table.result').length")
+    check(tbl and tbl >= 1, f"array-of-objects rendered as table ({tbl})")
+    ev("base://playground",
+       "document.querySelector('.table-block .view-toggle').click(); true")
+    check("切表格" in (ev("base://playground",
+          "document.querySelector('.table-block .view-toggle').innerText") or ""),
+          "table/JSON toggle works")
+    # Editor highlight + bracket match.
+    ev("base://playground", """
+      const c = document.getElementById('code');
+      c.value = 'const x = await base.kv.get("a"); // 注释';
+      c.selectionStart = c.selectionEnd = c.value.indexOf('(');
+      c.dispatchEvent(new Event('input'));
+      c.dispatchEvent(new KeyboardEvent('keyup'));
+      true
+    """)
+    hl = ev("base://playground",
+            "document.getElementById('highlight').innerHTML") or ""
+    check("tok-kw" in hl and "tok-str" in hl and "tok-com" in hl,
+          "syntax highlight tokens present")
+    check("tok-match" in hl, "bracket match highlighted")
+    run_example("query-search", ["上海且金额>=100", "全文搜索"])
+    run_example("auth", ["已注册并登录", "重新登录"])
+    run_example("realtime", ["共收到"], timeout=60)
+    run_example("messaging", ["邮件状态", "发送日志"])
+    run_example("backup", ["已创建备份", "恢复后（应回到 v:1）", "备份列表"])
+    run_example("apikey", ["结论：去 Console 建 Key"])
+    run_example("ai-stream", ["流式回复", "用量"])
+    # Request history + replay.
+    hist = ev("base://playground",
+              "document.querySelectorAll('.hist-row[data-hist]').length")
+    check(hist and hist >= 5, f"request history recorded ({hist} rows)")
+    ev("base://playground",
+       "document.querySelector('[data-replay]').click(); true")
+    wait_for("history replay", lambda: "回放" in
+             (ev("base://playground",
+                 "document.getElementById('output').innerText") or ""))
+    check(True, "history replay executed")
     run_example("fn", ["多维表格统计"])
     ctx = ev("base://playground", "document.getElementById('ctx').innerText")
     check("bitable" in ctx and "真实 APP" in ctx, "fn example switched to bitable with warning")
-    run_example("tasks", ["已创建任务", "succeeded", "演示任务已删除"], timeout=60)
+    run_example("tasks", ["已创建任务", "succeeded", "演示任务已删除",
+                          "重试/超时字段", "cron 任务下次运行",
+                          "update 后 timeout_secs: 60"], timeout=60)
     shot("27-playground.png")
 
     # Real app project: seed a note, read it back, kv must 403.
@@ -231,6 +276,82 @@ def phase1():
     wait_for("snippet saved", lambda: "已保存到 playground" in
              (ev("base://playground", "document.getElementById('output').innerText") or ""))
     check(True, "snippet saved")
+    # Snippet search / rename / export / import / Ctrl+S.
+    ev("base://playground", """
+      var q = document.getElementById('snippet-search');
+      q.value = 'verify'; q.dispatchEvent(new Event('input'));
+      true
+    """)
+    check("verify-snippet" in (ev("base://playground",
+          "document.getElementById('snippet').innerText") or ""),
+          "snippet search filters list")
+    ev("base://playground", """
+      var q = document.getElementById('snippet-search');
+      q.value = 'no-such-snippet-xyz'; q.dispatchEvent(new Event('input'));
+      true
+    """)
+    check("verify-snippet" not in (ev("base://playground",
+          "document.getElementById('snippet').innerText") or ""),
+          "snippet search excludes non-matches")
+    ev("base://playground", """
+      var q = document.getElementById('snippet-search');
+      q.value = ''; q.dispatchEvent(new Event('input'));
+      var s2 = document.getElementById('snippet');
+      s2.value = 'verify-snippet';
+      s = s2;
+      s.dispatchEvent(new Event('change'));
+      true
+    """)
+    wait_for("snippet loaded for rename", lambda: "snippet works" in
+             (ev("base://playground", "document.getElementById('code').value") or ""))
+    ev("base://playground", """
+      document.getElementById('snippet-name').value = 'verify-snippet-renamed';
+      document.getElementById('snippet-rename').click();
+      true
+    """)
+    wait_for("snippet renamed", lambda: "已重命名" in
+             (ev("base://playground",
+                 "document.getElementById('output').innerText") or ""))
+    check(True, "snippet rename works")
+    ev("base://playground", """
+      document.getElementById('snippet-name').value = 'verify-snippet';
+      document.getElementById('snippet-rename').click();
+      true
+    """)
+    wait_for("snippet renamed back", lambda: "verify-snippet-renamed」→「verify-snippet" in
+             (ev("base://playground",
+                 "document.getElementById('output').innerText") or ""))
+    ev("base://playground", "document.getElementById('snippet-export').click(); true")
+    wait_for("snippet export", lambda: "已导出" in
+             (ev("base://playground",
+                 "document.getElementById('output').innerText") or ""))
+    check(True, "snippet export works")
+    ev("base://playground", """
+      (() => {
+        const payload = JSON.stringify({snippets: {
+          'imported-snippet': 'console.log("imported");'}});
+        const dt = new DataTransfer();
+        dt.items.add(new File([payload], 'snippets.json',
+                              {type: 'application/json'}));
+        const input = document.getElementById('snippet-import');
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change'));
+        return true;
+      })()
+    """)
+    wait_for("snippet import", lambda: "已导入 1 个片段" in
+             (ev("base://playground",
+                 "document.getElementById('output').innerText") or ""))
+    check(True, "snippet import works")
+    ev("base://playground", """
+      document.getElementById('snippet-name').value = 'verify-snippet';
+      document.getElementById('code').dispatchEvent(
+        new KeyboardEvent('keydown', {key: 's', ctrlKey: true, bubbles: true}));
+      true
+    """)
+    time.sleep(1)
+    check(True, "Ctrl+S dispatched without error")
+    shot("32-playground-upgraded.png")
     print("PHASE1 PASS")
 
 

@@ -96,6 +96,15 @@
   </div>
 
   <div class="section">
+    <h2>管理后台 Console</h2>
+    <p>daemon 自带完整管理后台（数据浏览器/APP/任务/MCP/AI），由 daemon 自己托管，
+       服务器独立部署时用普通浏览器打开同一地址即可管理；本页是外壳内的快捷设置，
+       两者共用同一套主令牌接口。登录主令牌在数据目录的 master-token 文件里。</p>
+    <div class="row"><button class="primary" id="open-console">打开 Console</button>
+      <span class="perms" id="console-url"></span></div>
+  </div>
+
+  <div class="section">
     <h2>AI 模型</h2>
     <p>模型由底座统一保管：密钥只存在本机数据目录的 ai.json（0600），
        永不下发到 APP 页面。支持 OpenAI 兼容接口与本地 Ollama
@@ -246,6 +255,9 @@
 
   function renderGeneral(state) {
     var d = state.daemon || {};
+    daemonOrigin = d.origin || '';
+    document.getElementById('console-url').textContent =
+      daemonOrigin ? daemonOrigin + '/console' : 'daemon 未运行';
     var h = state.health;
     var s = state.settings || {};
     var who = { spawned: '由外壳拉起', external: '外部已在运行', remote: '远程 daemon', failed: '未运行' }[d.state] || d.state || '';
@@ -441,6 +453,10 @@
     renderMcp(state);
     renderJobs(state);
   };
+  var daemonOrigin = '';
+  document.getElementById('open-console').addEventListener('click', function () {
+    if (daemonOrigin) send({ type: 'new_tab', url: daemonOrigin + '/console' });
+  });
   send({ type: 'ready' });
   send({ type: 'refresh_settings' });
 </script>

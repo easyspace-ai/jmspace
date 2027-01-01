@@ -65,11 +65,22 @@ Copy-Item target\release\jm-mcp.exe $Out
 foreach ($app in @("notes", "todo")) {
   New-Item -ItemType Directory -Force (Join-Path $Out "apps\$app") | Out-Null
   Copy-Item "apps\$app\manifest.json", "apps\$app\index.html" (Join-Path $Out "apps\$app")
+  if (Test-Path "apps\$app\README.md") {
+    Copy-Item "apps\$app\README.md" (Join-Path $Out "apps\$app")
+  }
+  # todo ships backend functions (reminder scan); a static app
+  # without its functions/ dir silently loses scheduled jobs.
+  if (Test-Path "apps\$app\functions") {
+    Copy-Item "apps\$app\functions" (Join-Path $Out "apps\$app\functions") -Recurse
+  }
 }
 New-Item -ItemType Directory -Force (Join-Path $Out "apps\bitable") | Out-Null
 Copy-Item apps\bitable\manifest.json (Join-Path $Out "apps\bitable")
 Copy-Item apps\bitable\dist (Join-Path $Out "apps\bitable\dist") -Recurse
 Copy-Item apps\bitable\functions (Join-Path $Out "apps\bitable\functions") -Recurse
+if (Test-Path apps\bitable\README.md) {
+  Copy-Item apps\bitable\README.md (Join-Path $Out "apps\bitable")
+}
 Copy-Item README.md $Out
 
 $Zip = Join-Path $Root "dist-package\$Pkg.zip"

@@ -7,9 +7,15 @@
 //   - files: attachment uploads
 //   - health
 // AI goes through the daemon AI gateway (ai.chat permission).
-// Automations webhook / backups / WebDAV are not provided by the
-// base yet; those calls fail with an explicit "not configured"
-// error instead of pretending to succeed (see apps/bitable/README).
+// Backups are daemon project snapshots (data.backup permission):
+// one .jmbak package with the whole project DB + attachments.
+// Automation outbound webhooks go through the daemon messaging
+// pipeline (webhooks permission): HMAC-signed, retried, SSRF-
+// checked, delivery-logged. WebDAV backup sync and orphan
+// attachment cleanup are daemon capabilities too (data.backup /
+// files permissions); automation email goes through the daemon
+// SMTP pipeline (mail.send), scheduled rules run in a daemon
+// JS function (functions/automation.js).
 
 import type {
   BackupSummary,
@@ -37,6 +43,13 @@ const authHeaders: Record<string, string> = APP_TOKEN
   ? { Authorization: `Bearer ${APP_TOKEN}` }
   : {};
 
+// Per-page client id: tags this window's writes so the realtime
+// stream can suppress our own echo (other windows still update).
+const CLIENT_ID =
+  'bitable-' +
+  (globalThis.crypto?.randomUUID?.() ??
+    Math.random().toString(36).slice(2) + Date.now().toString(36));
+
 /** File URLs load via <img>/<a>, which cannot send headers; the
  *  daemon also accepts ?token= for file fetches. Stored URLs stay
  *  clean; the token is appended at render time. */
@@ -53,14 +66,221 @@ export interface BackendHealth {
   daemonVersion: string | null;
 }
 
-async function request(path: string, options: RequestInit = {}): Promise<any> {
+// --- End-user login gate -------------------------------------------------
+// When the daemon project has require_auth on (server deployment),
+// data calls return 401 {code: "auth_required"} until the user
+// logs in. The session itself is an HttpOnly cookie set by the
+// daemon; this overlay only collects credentials and retries the
+// original request once. Concurrent 401s share one prompt.
+let loginGatePromise: Promise<void> | null = null;
+
+function ensureLoggedIn(): Promise<void> {
+  if (loginGatePromise) return loginGatePromise;
+  loginGatePromise = new Promise<void>((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.id = 'jm-login-overlay';
+    overlay.style.cssText =
+      'position:fixed;inset:0;background:rgba(32,33,36,.82);backdrop-filter:blur(6px);z-index:99999;' +
+      'display:flex;align-items:center;justify-content:center;font-family:' +
+      '-apple-system,"PingFang SC","Microsoft YaHei",sans-serif';
+    overlay.innerHTML =
+      '<div style="background:#fff;border-radius:16px;padding:28px;width:min(380px,90vw);' +
+      'box-shadow:0 8px 32px rgba(0,0,0,.25)">' +
+      '<h2 style="font-size:18px;margin:0 0 6px">多维表格</h2>' +
+      '<p id="jm-login-hint" style="font-size:13px;color:#5f6368;line-height:1.6;margin:0 0 16px">' +
+      '该部署已开启用户认证，请登录后继续。没有账号可直接注册（首个注册用户为管理员）。</p>' +
+      '<div id="jm-login-error" style="display:none;background:#fce8e6;color:#a50e0e;' +
+      'border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px"></div>' +
+      '<input id="jm-login-email" type="email" placeholder="邮箱" autocomplete="username" ' +
+      'style="width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #dadce0;' +
+      'border-radius:10px;font-size:14px;margin-bottom:10px">' +
+      '<input id="jm-login-password" type="password" placeholder="密码（至少 8 位）" ' +
+      'autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:10px 12px;' +
+      'border:1px solid #dadce0;border-radius:10px;font-size:14px;margin-bottom:14px">' +
+      '<input id="jm-login-invite" placeholder="邀请码" style="display:none;width:100%;' +
+      'box-sizing:border-box;padding:10px 12px;border:1px solid #dadce0;border-radius:10px;' +
+      'font-size:14px;margin-bottom:14px">' +
+      '<div id="jm-login-note" style="display:none;background:#e8f0fe;color:#174ea6;' +
+      'border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px"></div>' +
+      '<div id="jm-login-oauth"></div>' +
+      '<button id="jm-login-submit" style="width:100%;padding:11px;border:0;border-radius:10px;' +
+      'background:#1a73e8;color:#fff;font-size:14px;cursor:pointer">登录</button>' +
+      '<button id="jm-login-toggle" style="width:100%;padding:9px;border:0;background:none;' +
+      'color:#1a73e8;font-size:13px;cursor:pointer;margin-top:6px">没有账号？注册</button>' +
+      '<button id="jm-login-forgot" style="width:100%;padding:9px;border:0;background:none;' +
+      'color:#5f6368;font-size:13px;cursor:pointer">忘记密码？</button>' +
+      '<button id="jm-login-resend" style="display:none;width:100%;padding:9px;border:0;' +
+      'background:none;color:#1a73e8;font-size:13px;cursor:pointer">重新发送验证邮件</button></div>';
+    document.body.appendChild(overlay);
+    let mode: 'login' | 'register' | 'forgot' = 'login';
+    let registration: string = 'open';
+    let mailConfigured = false;
+    const emailEl = overlay.querySelector<HTMLInputElement>('#jm-login-email')!;
+    const passwordEl = overlay.querySelector<HTMLInputElement>('#jm-login-password')!;
+    const inviteEl = overlay.querySelector<HTMLInputElement>('#jm-login-invite')!;
+    const errorEl = overlay.querySelector<HTMLDivElement>('#jm-login-error')!;
+    const noteEl = overlay.querySelector<HTMLDivElement>('#jm-login-note')!;
+    const hintEl = overlay.querySelector<HTMLParagraphElement>('#jm-login-hint')!;
+    const submitEl = overlay.querySelector<HTMLButtonElement>('#jm-login-submit')!;
+    const toggleEl = overlay.querySelector<HTMLButtonElement>('#jm-login-toggle')!;
+    const forgotEl = overlay.querySelector<HTMLButtonElement>('#jm-login-forgot')!;
+    const resendEl = overlay.querySelector<HTMLButtonElement>('#jm-login-resend')!;
+    emailEl.focus();
+    const showNote = (text: string) => {
+      noteEl.textContent = text;
+      noteEl.style.display = 'block';
+    };
+    const applyMode = () => {
+      submitEl.textContent =
+        mode === 'login' ? '登录' : mode === 'register' ? '注册并登录' : '发送重置邮件';
+      toggleEl.textContent = mode === 'register' ? '已有账号？登录' : '没有账号？注册';
+      toggleEl.style.display = registration === 'closed' && mode !== 'register' ? 'none' : 'block';
+      passwordEl.style.display = mode === 'forgot' ? 'none' : 'block';
+      inviteEl.style.display = mode === 'register' && registration === 'invite' ? 'block' : 'none';
+      forgotEl.style.display = mode === 'forgot' ? 'none' : 'block';
+      errorEl.style.display = 'none';
+    };
+    // Registration / verification policy drives the gate shape.
+    void fetch(`/api/projects/${PROJECT}/auth/config`, { headers: authHeaders })
+      .then((r) => r.json())
+      .then((cfg) => {
+        registration = cfg.registration || 'open';
+        mailConfigured = !!cfg.mail_configured;
+        if (registration === 'closed') {
+          hintEl.textContent = '该部署已开启用户认证且关闭注册，请用已有账号登录，或联系管理员创建账号。';
+        } else if (registration === 'invite') {
+          hintEl.textContent = '该部署已开启用户认证，注册需要邀请码。已有账号直接登录。';
+        }
+        if (!mailConfigured) forgotEl.textContent = '忘记密码？（邮件未配置，联系管理员重置）';
+        // OAuth buttons only when the daemon has a configured,
+        // enabled provider for this project.
+        const oauthEl = overlay.querySelector<HTMLDivElement>('#jm-login-oauth')!;
+        const providers: Array<{ id: string; label: string; start_url: string }> =
+          Array.isArray(cfg.oauth_providers) ? cfg.oauth_providers : [];
+        oauthEl.innerHTML = providers
+          .map(
+            (p) =>
+              '<button data-oauth="' + p.id + '" style="width:100%;padding:11px;' +
+              'border:1px solid #dadce0;border-radius:10px;background:#fff;color:#202124;' +
+              'font-size:14px;cursor:pointer;margin-bottom:10px">使用 ' +
+              String(p.label).replace(/[<>&"]/g, '') + ' 登录</button>',
+          )
+          .join('');
+        oauthEl.querySelectorAll<HTMLButtonElement>('button[data-oauth]').forEach((btn) => {
+          btn.onclick = () => {
+            const p = providers.find((x) => x.id === btn.dataset.oauth);
+            if (p) {
+              window.location.href =
+                p.start_url + '?return_to=' + encodeURIComponent(window.location.pathname);
+            }
+          };
+        });
+        applyMode();
+      })
+      .catch(() => undefined);
+    toggleEl.onclick = () => {
+      mode = mode === 'register' ? 'login' : 'register';
+      applyMode();
+    };
+    forgotEl.onclick = () => {
+      mode = 'forgot';
+      applyMode();
+    };
+    resendEl.onclick = async () => {
+      resendEl.disabled = true;
+      try {
+        const res = await fetch(`/api/projects/${PROJECT}/auth/resend-verification`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ email: emailEl.value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+        showNote(data.note || '验证邮件已发送，请查收。');
+      } catch (e) {
+        errorEl.textContent = e instanceof Error ? e.message : String(e);
+        errorEl.style.display = 'block';
+      } finally {
+        resendEl.disabled = false;
+      }
+    };
+    const submit = async () => {
+      submitEl.disabled = true;
+      errorEl.style.display = 'none';
+      try {
+        if (mode === 'forgot') {
+          const res = await fetch(`/api/projects/${PROJECT}/auth/password-reset/request`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify({ email: emailEl.value }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+          showNote(data.note || '如果该邮箱已注册，重置邮件已发送，请查收。');
+          submitEl.disabled = false;
+          return;
+        }
+        const res = await fetch(`/api/projects/${PROJECT}/auth/${mode}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({
+            email: emailEl.value,
+            password: passwordEl.value,
+            ...(mode === 'register' && inviteEl.value
+              ? { invite_code: inviteEl.value }
+              : {}),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (data.code === 'email_unverified') resendEl.style.display = 'block';
+          throw new Error(data.error || `请求失败 (${res.status})`);
+        }
+        if (data.email_verification_required) {
+          mode = 'login';
+          applyMode();
+          resendEl.style.display = 'block';
+          showNote(data.note || '注册成功，请点击验证邮件中的链接完成验证后再登录。');
+          submitEl.disabled = false;
+          return;
+        }
+        overlay.remove();
+        loginGatePromise = null;
+        resolve();
+      } catch (e) {
+        errorEl.textContent = e instanceof Error ? e.message : String(e);
+        errorEl.style.display = 'block';
+        submitEl.disabled = false;
+      }
+    };
+    submitEl.onclick = submit;
+    passwordEl.onkeydown = (e) => {
+      if (e.key === 'Enter') void submit();
+    };
+  });
+  return loginGatePromise;
+}
+
+async function request(path: string, options: RequestInit = {}, retried = false): Promise<any> {
   const res = await fetch(path, {
+    credentials: 'same-origin',
     ...options,
-    headers: { 'Content-Type': 'application/json', ...authHeaders },
+    headers: {
+      'Content-Type': 'application/json',
+      'x-jm-client-id': CLIENT_ID,
+      ...authHeaders,
+    },
   });
   if (res.status === 404) return null;
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.code === 'auth_required' && !retried) {
+      await ensureLoggedIn();
+      return request(path, options, true);
+    }
     throw new Error(data.error || `请求失败 (${res.status})`);
   }
   return res.status === 204 ? null : res.json();
@@ -138,6 +358,72 @@ export async function deleteBaseApi(baseId: string): Promise<void> {
   const docs = await listBaseDocs();
   if (docs.length <= 1) throw new Error('至少保留一个多维表格');
   await request(`${root}/${encodeURIComponent(baseId)}`, { method: 'DELETE' });
+}
+
+export interface BaseChangeEvent {
+  kind: string;
+  doc_id?: string;
+  document?: BitableBase;
+  origin?: string;
+}
+
+/**
+ * Realtime: subscribe to `bases` document changes from other
+ * windows/users (own writes are echo-suppressed via CLIENT_ID).
+ * EventSource reconnects automatically and the daemon replays
+ * missed events by Last-Event-ID; `onResync` means the replay
+ * window was missed (or the project was restored) and the caller
+ * must refetch. Returns an unsubscribe function.
+ */
+export function subscribeBasesRealtime(
+  onChange: (ev: BaseChangeEvent) => void,
+  onResync: () => void
+): () => void {
+  let closed = false;
+  let source: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let backoff = 1000;
+  const connect = () => {
+    if (closed) return;
+    const qs = new URLSearchParams({ collections: COLLECTION });
+    if (APP_TOKEN) qs.set('token', APP_TOKEN);
+    source = new EventSource(`/api/projects/${PROJECT}/realtime?${qs}`);
+    source.addEventListener('change', (msg) => {
+      backoff = 1000;
+      try {
+        const ev = JSON.parse((msg as MessageEvent).data) as BaseChangeEvent;
+        if (ev.origin === CLIENT_ID) return; // own echo
+        if (ev.kind === 'project.restored') {
+          onResync();
+          return;
+        }
+        onChange(ev);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+    source.addEventListener('resync', () => onResync());
+    source.onerror = () => {
+      // EventSource hides the status: a 401 (require_auth session
+      // expired) looks like a network drop. Probe through the
+      // normal request path, which raises the login gate when
+      // needed, then reconnect with backoff.
+      source?.close();
+      source = null;
+      if (closed) return;
+      retryTimer = window.setTimeout(async () => {
+        await request(root).catch(() => null);
+        connect();
+      }, backoff);
+      backoff = Math.min(backoff * 2, 15000);
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    if (retryTimer) window.clearTimeout(retryTimer);
+    source?.close();
+  };
 }
 
 /** Fast path for cell edits: patch one record inside its base document. */
@@ -258,7 +544,7 @@ export async function fetchAIStatus(): Promise<AIStatus | null> {
 async function aiChat(
   system: string,
   user: string,
-  options?: { temperature?: number; maxTokens?: number; signal?: AbortSignal }
+  options?: { temperature?: number; maxTokens?: number; signal?: AbortSignal; _authRetried?: boolean }
 ): Promise<string> {
   const res = await fetch('/api/ai/chat', {
     method: 'POST',
@@ -275,11 +561,84 @@ async function aiChat(
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && data.code === 'auth_required' && !options?._authRetried) {
+      await ensureLoggedIn();
+      return aiChat(system, user, { ...options, _authRetried: true });
+    }
     throw new Error(data.error || `AI 网关请求失败 (${res.status})`);
   }
   const content = String(data.content ?? '').trim();
   if (!content) throw new Error('AI 接口未返回有效文本内容');
   return content;
+}
+
+/** Streaming variant: onDelta fires per model chunk (SSE). */
+async function aiChatStream(
+  system: string,
+  user: string,
+  options: {
+    temperature?: number;
+    maxTokens?: number;
+    onDelta?: (text: string) => void;
+    _authRetried?: boolean;
+  }
+): Promise<string> {
+  const res = await fetch('/api/ai/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...authHeaders },
+    body: JSON.stringify({
+      messages: [
+        { role: 'system', content: system.slice(0, 8000) },
+        { role: 'user', content: user.slice(0, 24000) },
+      ],
+      temperature: options.temperature ?? 0.3,
+      max_tokens: options.maxTokens ?? 1024,
+    }),
+  });
+  if (!res.ok || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.code === 'auth_required' && !options._authRetried) {
+      await ensureLoggedIn();
+      return aiChatStream(system, user, { ...options, _authRetried: true });
+    }
+    throw new Error(data.error || `AI 网关请求失败 (${res.status})`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let finished = false;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      let event = 'message';
+      let data = '';
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) event = line.slice(6).trim();
+        else if (line.startsWith('data:')) data += line.slice(5).trim();
+      }
+      if (!data) continue;
+      const parsed = JSON.parse(data);
+      if (event === 'delta') {
+        content += parsed.delta || '';
+        options.onDelta?.(content);
+      } else if (event === 'done') {
+        content = String(parsed.content ?? content);
+        finished = true;
+      } else if (event === 'error') {
+        throw new Error(parsed.error || 'AI 流式响应错误');
+      }
+    }
+  }
+  if (!finished) throw new Error('AI 流式响应未正常结束');
+  const text = content.trim();
+  if (!text) throw new Error('AI 接口未返回有效文本内容');
+  return text;
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
@@ -787,8 +1146,9 @@ export async function generateAIDigestApi(params: {
   tableName: string;
   statsText: string;
   recentRows: string[];
+  onDelta?: (text: string) => void;
 }): Promise<string> {
-  return aiChat(
+  return aiChatStream(
     '你是个人效率助理。请基于多维表格的统计指标和近期记录，输出一份简明清晰的中文工作简报（包含：整体进展、待办/逾期重点、下一步建议），纯文本排版，控制在 250 字以内。',
     [
       `多维表格：${params.baseTitle}`,
@@ -798,53 +1158,199 @@ export async function generateAIDigestApi(params: {
       '记录摘要：',
       params.recentRows.slice(0, 30).join('\n') || '(暂无记录)',
     ].join('\n'),
-    { temperature: 0.35, maxTokens: 600 }
+    { temperature: 0.35, maxTokens: 600, onDelta: params.onDelta }
   );
 }
 
 // ---------------------------------------------------------------------------
-// Not yet provided by the base: explicit not-configured degradation.
+// Automation / WebDAV / orphan cleanup — all reconnected to
+// jm-daemon capabilities (night slice 22).
 // ---------------------------------------------------------------------------
 
-const NOT_CONFIGURED = '底座尚未提供此能力（自动化/备份待接入 jm-daemon）';
-
+/**
+ * Automation outbound webhook via jm-daemon (webhooks permission):
+ * the daemon signs (HMAC-SHA256), SSRF-checks, retries with
+ * backoff and logs the delivery; this resolves after the first
+ * attempt settles so the automation UI can report truthfully.
+ * Private/loopback targets are refused for app tokens — a local
+ * receiver must be allowlisted as a Console subscription instead.
+ */
 export async function triggerWebhookApi(
-  _url: string,
-  _payload: Record<string, unknown>
+  url: string,
+  payload: Record<string, unknown>
 ): Promise<{ ok: boolean; status: number; message: string }> {
-  return { ok: false, status: 501, message: NOT_CONFIGURED };
+  try {
+    const data = await request(`/api/projects/${PROJECT}/webhooks/trigger`, {
+      method: 'POST',
+      body: JSON.stringify({ url, payload, event: 'bitable.automation' }),
+    });
+    return {
+      ok: Boolean(data?.ok),
+      status: typeof data?.status === 'number' ? data.status : 0,
+      message: data?.message ?? (data?.ok ? '投递成功' : '投递未成功'),
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      status: 0,
+      message: e instanceof Error ? e.message : String(e),
+    };
+  }
 }
 
+/** Rotate the per-base inbound webhook token. The token lives in
+ *  the base document (the daemon's public inbound function checks
+ *  it), so rotation is just generating a fresh secret the caller
+ *  persists into the base; the old one stops matching at once. */
 export async function rotateInboundTokenApi(_baseId: string): Promise<string> {
-  throw new Error(NOT_CONFIGURED);
+  const bytes = new Uint8Array(24);
+  globalThis.crypto.getRandomValues(bytes);
+  return (
+    'inb_' +
+    Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  );
+}
+
+/** Automation email via jm-daemon SMTP (mail.send permission).
+ *  Unconfigured SMTP surfaces the daemon's explicit setup hint. */
+export async function sendAutomationEmailApi(params: {
+  to: string;
+  subject: string;
+  text: string;
+}): Promise<{ ok: boolean; message: string }> {
+  try {
+    await request(`/api/projects/${PROJECT}/mail/send`, {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    return { ok: true, message: `邮件已发送至 ${params.to}` };
+  } catch (e) {
+    return {
+      ok: false,
+      message: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+// Project snapshot backups via jm-daemon (data.backup permission).
+// A snapshot covers the whole bitable project (every base +
+// attachments), not a single base; `filename` carries the backup
+// id the daemon assigned. Restore verifies the package and
+// snapshots current state first (reason "pre-restore").
+
+interface DaemonBackup {
+  id: string;
+  reason: string;
+  label: string;
+  created_at: number;
+  size: number;
+}
+
+function toBackupSummary(b: DaemonBackup, baseId = ''): BackupSummary {
+  return {
+    filename: b.id,
+    baseId,
+    baseTitle: b.label || '多维表格项目快照',
+    reason: b.reason,
+    size: b.size,
+    createdAt: new Date(b.created_at * 1000).toISOString(),
+  };
 }
 
 export async function listBackupsApi(): Promise<BackupSummary[]> {
-  return [];
+  const data = await request(`/api/projects/${PROJECT}/backups`);
+  return ((data?.backups ?? []) as DaemonBackup[]).map((b) => toBackupSummary(b));
 }
 
 export async function createBackupApi(
-  _baseId?: string,
-  _reason = 'manual'
+  baseId?: string,
+  reason = 'manual'
 ): Promise<BackupSummary> {
-  throw new Error(NOT_CONFIGURED);
+  const data = await request(`/api/projects/${PROJECT}/backups`, {
+    method: 'POST',
+    body: JSON.stringify({ reason, label: '多维表格手动快照' }),
+  });
+  return toBackupSummary(data as DaemonBackup, baseId ?? '');
 }
 
-export async function restoreBackupApi(_filename: string): Promise<BitableBase> {
-  throw new Error(NOT_CONFIGURED);
+export async function restoreBackupApi(filename: string): Promise<BitableBase> {
+  await request(
+    `/api/projects/${PROJECT}/backups/${encodeURIComponent(filename)}/restore`,
+    { method: 'POST' }
+  );
+  // Whole-project restore: hand back the first base in the
+  // restored data (the modal imports it as the current base).
+  const docs = await listBaseDocs();
+  if (docs.length === 0) throw new Error('恢复完成，但快照中没有多维表格数据');
+  return docs[0];
 }
 
-export async function deleteBackupApi(_filename: string): Promise<void> {
-  throw new Error(NOT_CONFIGURED);
+export async function deleteBackupApi(filename: string): Promise<void> {
+  await request(`/api/projects/${PROJECT}/backups/${encodeURIComponent(filename)}`, {
+    method: 'DELETE',
+  });
 }
 
 export interface WebDavStatus {
   configured: boolean;
   targetOrigin: string | null;
+  url?: string;
+  username?: string;
+  hasPassword?: boolean;
+  dir?: string;
+  intervalSecs?: number;
+  lastSyncAt?: number;
+  lastResult?: string;
+  envOverride?: boolean;
+}
+
+function toWebDavStatus(data: any): WebDavStatus {
+  return {
+    configured: Boolean(data?.configured),
+    targetOrigin: data?.targetOrigin ?? null,
+    url: data?.url ?? '',
+    username: data?.username ?? '',
+    hasPassword: Boolean(data?.has_password),
+    dir: data?.dir ?? '',
+    intervalSecs: data?.interval_secs ?? 0,
+    lastSyncAt: data?.last_sync_at ?? 0,
+    lastResult: data?.last_result ?? '',
+    envOverride: Boolean(data?.env_override),
+  };
 }
 
 export async function fetchWebDavStatusApi(): Promise<WebDavStatus | null> {
-  return { configured: false, targetOrigin: null };
+  const data = await request(`/api/projects/${PROJECT}/backups/webdav`);
+  return data ? toWebDavStatus(data) : null;
+}
+
+/** Save WebDAV config daemon-side (password stored 0600, never
+ *  echoed; empty password keeps the stored one). */
+export async function saveWebDavConfigApi(cfg: {
+  url: string;
+  username: string;
+  password: string;
+  dir: string;
+  intervalSecs: number;
+}): Promise<WebDavStatus> {
+  const data = await request(`/api/projects/${PROJECT}/backups/webdav`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      url: cfg.url,
+      username: cfg.username,
+      password: cfg.password,
+      dir: cfg.dir,
+      interval_secs: cfg.intervalSecs,
+    }),
+  });
+  return toWebDavStatus(data);
+}
+
+export async function testWebDavApi(): Promise<{ ok: boolean; message: string }> {
+  const data = await request(`/api/projects/${PROJECT}/backups/webdav/test`, {
+    method: 'POST',
+  });
+  return { ok: Boolean(data?.ok), message: data?.message ?? '连接成功' };
 }
 
 export async function syncWebDavBackupApi(): Promise<{
@@ -853,24 +1359,93 @@ export async function syncWebDavBackupApi(): Promise<{
   size: number;
   status: number;
 }> {
-  throw new Error(NOT_CONFIGURED);
+  const data = await request(`/api/projects/${PROJECT}/backups/webdav/sync`, {
+    method: 'POST',
+  });
+  return {
+    ok: Boolean(data?.ok),
+    filename: data?.filename ?? '',
+    size: data?.size ?? 0,
+    status: data?.status ?? 0,
+  };
+}
+
+export interface WebDavRemoteFile {
+  filename: string;
+  size: number;
+  modified: string;
+}
+
+export async function listWebDavRemoteApi(): Promise<WebDavRemoteFile[]> {
+  const data = await request(`/api/projects/${PROJECT}/backups/webdav/remote`);
+  return (data?.files ?? []) as WebDavRemoteFile[];
+}
+
+/** Pull a remote package into the local backup list (restore is
+ *  still an explicit separate step in the backups UI). */
+export async function pullWebDavBackupApi(
+  filename: string
+): Promise<{ ok: boolean; filename: string; size: number }> {
+  const data = await request(`/api/projects/${PROJECT}/backups/webdav/pull`, {
+    method: 'POST',
+    body: JSON.stringify({ filename }),
+  });
+  return { ok: Boolean(data?.ok), filename: data?.filename ?? filename, size: data?.size ?? 0 };
+}
+
+/** Download a fresh whole-project snapshot package (.jmbak zip)
+ *  — replaces the old dead /api/backups/export-zip link. */
+export async function downloadProjectPackageApi(): Promise<void> {
+  const created = await createBackupApi(undefined, 'manual');
+  const res = await fetch(
+    `/api/projects/${PROJECT}/backups/${encodeURIComponent(created.filename)}/download`,
+    { credentials: 'same-origin', headers: { ...authHeaders } }
+  );
+  if (!res.ok) throw new Error(`下载失败 (${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `bitable-${created.filename}.jmbak`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export interface OrphanUploadItem {
+  id: string;
   filename: string;
   size: number;
   updatedAt: string;
 }
 
+/** Scan daemon-side: files referenced by no document/KV value. */
 export async function scanOrphanUploadsApi(): Promise<{
   orphans: OrphanUploadItem[];
   totalBytes: number;
 }> {
-  return { orphans: [], totalBytes: 0 };
+  const data = await request(`/api/projects/${PROJECT}/files/orphan-scan`, {
+    method: 'POST',
+  });
+  const orphans = ((data?.orphans ?? []) as any[]).map((o) => ({
+    id: o.id,
+    filename: o.filename,
+    size: o.size ?? 0,
+    updatedAt:
+      typeof o.updatedAt === 'number'
+        ? new Date(o.updatedAt * 1000).toISOString()
+        : String(o.updatedAt ?? ''),
+  }));
+  return { orphans, totalBytes: data?.totalBytes ?? 0 };
 }
 
+/** Delete scanned orphans by id; the daemon re-scans first and
+ *  only deletes ids still unreferenced at confirm time. */
 export async function cleanupOrphanUploadsApi(
-  _filenames: string[]
+  ids: string[]
 ): Promise<{ deleted: number; freedBytes: number }> {
-  throw new Error(NOT_CONFIGURED);
+  const data = await request(`/api/projects/${PROJECT}/files/orphan-cleanup`, {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+  return { deleted: data?.deleted ?? 0, freedBytes: data?.freedBytes ?? 0 };
 }

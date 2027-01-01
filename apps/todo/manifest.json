@@ -1,13 +1,1 @@
-{
-  "id": "todo",
-  "name": "待办",
-  "version": "0.1.0",
-  "description": "任务清单：优先级、截止日期、筛选与统计",
-  "entry": "index.html",
-  "static": true,
-  "permissions": [
-    "data.collections"
-  ],
-  "icon": "✅",
-  "color": "#188038"
-}
+{"color":"#188038","description":"任务清单：清单分组、子任务、重复任务、到期提醒（定时扫描+横幅/浏览器通知，可选 webhook/邮件）、拖拽排序、日历视图。权限说明：data.collections 存任务/清单/提醒；data.kv 存提醒设置；functions+tasks 每 5 分钟扫描到期任务生成提醒；webhooks 把提醒推送到你配置的 URL；mail.send 在你填写提醒邮箱后发送到期汇总（需 Console 配 SMTP）。","entry":"index.html","icon":"✅","id":"todo","name":"待办","permissions":["data.collections","data.kv","functions","tasks","webhooks","mail.send"],"schedules":[{"interval_secs":300,"kind":"function","name":"reminder-check","params":{"function":"reminderCheck"}}],"static":true,"version":"0.2.0"}

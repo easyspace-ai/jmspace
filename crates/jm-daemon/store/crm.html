@@ -1,0 +1,29 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>客户 CRM</title>
+<style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#101828}
+.wrap{max-width:860px;margin:0 auto;padding:32px 20px}h1{font-size:22px}input,select,button{padding:9px 12px;border:1px solid #d0d5dd;border-radius:9px;font-size:14px}
+button{background:#2563eb;color:#fff;border:0;cursor:pointer}.row{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
+.card{background:#fff;border:1px solid #e4e7ec;border-radius:12px;padding:14px 16px;margin-bottom:10px;display:flex;gap:12px;align-items:center}
+.tag{background:#eff4ff;color:#175cd3;border-radius:999px;padding:2px 10px;font-size:12px}.muted{color:#667085;font-size:13px}
+.del{background:#fef3f2;color:#b42318;margin-left:auto}</style></head><body><div class="wrap">
+<h1>👥 客户 CRM</h1><p class="muted">商店精选模板 · 数据存于本 APP 自己的项目</p>
+<div class="row"><input id="name" placeholder="客户名称"><input id="contact" placeholder="联系人/电话">
+<select id="stage"><option>线索</option><option>跟进中</option><option>已成交</option><option>已流失</option></select>
+<button id="add">新增客户</button></div><div id="list">加载中…</div></div>
+<script>
+var app=window.__JM_APP__,H={authorization:'Bearer '+app.token,'content-type':'application/json'};
+var base='/api/projects/'+app.project+'/collections/customers';
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+async function load(){var r=await fetch(base,{headers:H});var j=await r.json();var docs=j.documents||[];
+document.getElementById('list').innerHTML=docs.length?docs.map(function(d){
+return '<div class="card"><b>'+esc(d.name)+'</b><span class="tag">'+esc(d.stage||'线索')+'</span>'+
+'<span class="muted">'+esc(d.contact||'')+'</span><button class="del" data-id="'+esc(d.id)+'">删除</button></div>'}).join('')
+:'<p class="muted">暂无客户，新增第一个吧。</p>';
+document.querySelectorAll('.del').forEach(function(b){b.onclick=async function(){
+await fetch(base+'/'+encodeURIComponent(b.dataset.id),{method:'DELETE',headers:H});load();}});}
+document.getElementById('add').onclick=async function(){var name=document.getElementById('name').value.trim();
+if(!name)return;await fetch(base,{method:'POST',headers:H,body:JSON.stringify({id:'c'+Date.now(),name:name,
+contact:document.getElementById('contact').value.trim(),stage:document.getElementById('stage').value})});
+document.getElementById('name').value='';load();};
+load().catch(function(e){document.getElementById('list').textContent='加载失败：'+e});
+</script></body></html>

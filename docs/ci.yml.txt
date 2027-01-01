@@ -65,6 +65,14 @@ jobs:
           cargo build --workspace --release
           cargo test --workspace --release
 
+      # Docs route/link consistency + SDK scaffold smoke (no daemon
+      # needed; SDK integration test runs in verify scripts locally).
+      - name: Docs + SDK checks
+        shell: bash
+        run: |
+          python3 scripts/check_docs.py
+          node packages/sdk/test/scaffold.mjs
+
       # Package into an installable artifact per platform:
       # macOS .app (+dmg), Windows zip, Linux tar.gz. Each package
       # contains shell + jm-daemon + built-in apps + CEF runtime.

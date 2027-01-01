@@ -194,6 +194,7 @@ pub fn http_request_full(
     token: &str,
     json_body: &str,
     timeout_secs: u64,
+    user_session: Option<&str>,
 ) -> Option<(u16, String, Vec<u8>)> {
     let authority = origin
         .strip_prefix("http://")
@@ -206,10 +207,19 @@ pub fn http_request_full(
     stream
         .set_write_timeout(Some(Duration::from_secs(timeout_secs)))
         .ok()?;
+    // End-user session from Playground base.auth, forwarded so
+    // require_auth projects can be exercised. Header value is
+    // daemon-issued hex; strip anything that could break framing.
+    let session_header = match user_session {
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+            format!("X-JM-User-Session: {v}\r\n")
+        }
+        _ => String::new(),
+    };
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
          Content-Type: application/json\r\nAuthorization: Bearer {token}\r\n\
-         Content-Length: {}\r\n\r\n{json_body}",
+         {session_header}Content-Length: {}\r\n\r\n{json_body}",
         json_body.len()
     );
     stream.write_all(req.as_bytes()).ok()?;
@@ -251,8 +261,7 @@ fn dechunk_bytes(body: &[u8]) -> Vec<u8> {
         let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") else {
             break;
         };
-        let Ok(size) =
-            usize::from_str_radix(String::from_utf8_lossy(&rest[..nl]).trim(), 16)
+        let Ok(size) = usize::from_str_radix(String::from_utf8_lossy(&rest[..nl]).trim(), 16)
         else {
             break;
         };
@@ -551,7 +560,11 @@ pub fn mcp_command() -> String {
             return p;
         }
     }
-    let name = if cfg!(windows) { "jm-mcp.exe" } else { "jm-mcp" };
+    let name = if cfg!(windows) {
+        "jm-mcp.exe"
+    } else {
+        "jm-mcp"
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for cand in [
@@ -605,11 +618,10 @@ pub fn health_json() -> Option<serde_json::Value> {
 /// Capability tokens for Playground projects, cached host-side.
 /// Approval changes rotate an app's token; the proxy refetches on
 /// a 401, so a stale entry self-heals.
-fn playground_token_cache(
-) -> &'static Mutex<std::collections::HashMap<String, (String, Vec<String>, bool)>> {
-    static CACHE: OnceLock<
-        Mutex<std::collections::HashMap<String, (String, Vec<String>, bool)>>,
-    > = OnceLock::new();
+fn playground_token_cache()
+-> &'static Mutex<std::collections::HashMap<String, (String, Vec<String>, bool)>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (String, Vec<String>, bool)>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -681,5 +693,190 @@ pub fn app_url(app: &str) -> String {
     match port {
         Some(port) => format!("{scheme}://{app}.{base}:{port}/"),
         None => format!("{scheme}://{app}.{base}/"),
+    }
+}
+
+/// Stream an SSE endpoint (realtime) over a raw socket, invoking
+/// `on_frame(event, data)` per frame until the stream ends, the
+/// stop flag is set, or an error occurs. Returns the last event
+/// id seen so the caller can reconnect with Last-Event-ID replay.
+/// Plain HTTP only (the shell's daemon link is loopback/remote
+/// http, same as every other call in this module).
+pub fn stream_sse(
+    origin: &str,
+    path: &str,
+    token: &str,
+    user_session: Option<&str>,
+    last_event_id: Option<u64>,
+    stop: &std::sync::atomic::AtomicBool,
+    on_frame: &mut dyn FnMut(&str, &str),
+) -> Result<Option<u64>, String> {
+    let authority = origin
+        .strip_prefix("http://")
+        .ok_or("daemon origin 不是 http://，实时订阅不可用")?
+        .trim_end_matches('/');
+    let session_header = match user_session {
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+            format!("X-JM-User-Session: {v}\r\n")
+        }
+        _ => String::new(),
+    };
+    let last_header = match last_event_id {
+        Some(id) => format!("Last-Event-ID: {id}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
+         Accept: text/event-stream\r\nAuthorization: Bearer {token}\r\n\
+         {session_header}{last_header}\r\n"
+    );
+    stream_sse_req(origin, &req, last_event_id, stop, on_frame)
+}
+
+/// POST variant for the AI gateway stream (`/api/ai/chat/stream`):
+/// same SSE frame parsing, JSON body, no replay.
+pub fn stream_sse_post(
+    origin: &str,
+    path: &str,
+    token: &str,
+    json_body: &str,
+    on_frame: &mut dyn FnMut(&str, &str),
+) -> Result<(), String> {
+    let authority = origin
+        .strip_prefix("http://")
+        .ok_or("daemon origin 不是 http://，AI 流式不可用")?
+        .trim_end_matches('/');
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\
+         Accept: text/event-stream\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nAuthorization: Bearer {token}\r\n\r\n{json_body}",
+        json_body.len()
+    );
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    stream_sse_req(origin, &req, None, &stop, on_frame).map(|_| ())
+}
+
+fn stream_sse_req(
+    origin: &str,
+    req: &str,
+    last_event_id: Option<u64>,
+    stop: &std::sync::atomic::AtomicBool,
+    on_frame: &mut dyn FnMut(&str, &str),
+) -> Result<Option<u64>, String> {
+    use std::sync::atomic::Ordering;
+    let authority = origin
+        .strip_prefix("http://")
+        .ok_or("daemon origin 不是 http://，流式订阅不可用")?
+        .trim_end_matches('/');
+    let mut stream = TcpStream::connect(authority).map_err(|e| format!("连接 daemon 失败：{e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let mut raw: Vec<u8> = Vec::new(); // undecoded bytes
+    let mut body: Vec<u8> = Vec::new(); // decoded body bytes
+    let mut head_done = false;
+    let mut chunked = false;
+    let mut last_id = last_event_id;
+    let mut buf = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(last_id);
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(last_id), // server closed (e.g. slow-consumer drop)
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("读取实时流失败：{e}")),
+        }
+        if !head_done {
+            let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&raw[..split]).to_string();
+            let status: u16 = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if status != 200 {
+                // Error body (JSON) usually rides in the same
+                // packet; surface its message when present.
+                let tail = String::from_utf8_lossy(&raw[split..]).to_string();
+                let detail = tail
+                    .find('{')
+                    .and_then(|i| serde_json::from_str::<serde_json::Value>(&tail[i..]).ok())
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                return Err(if detail.is_empty() {
+                    format!("流式请求被拒绝（HTTP {status}）")
+                } else {
+                    format!("AI 网关错误（HTTP {status}）：{detail}")
+                });
+            }
+            chunked = head
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked");
+            raw.drain(..split);
+            head_done = true;
+        }
+        if chunked {
+            // Incremental dechunk: consume complete chunks only.
+            loop {
+                let Some(nl) = raw.windows(2).position(|w| w == b"\r\n") else {
+                    break;
+                };
+                let Ok(size) =
+                    usize::from_str_radix(String::from_utf8_lossy(&raw[..nl]).trim(), 16)
+                else {
+                    return Err("实时流分块编码损坏".into());
+                };
+                if size == 0 {
+                    return Ok(last_id);
+                }
+                if raw.len() < nl + 2 + size + 2 {
+                    break; // wait for the rest of this chunk
+                }
+                body.extend_from_slice(&raw[nl + 2..nl + 2 + size]);
+                raw.drain(..nl + 2 + size + 2);
+            }
+        } else {
+            body.append(&mut raw);
+        }
+        // Split complete SSE frames.
+        while let Some(pos) = body.windows(2).position(|w| w == b"\n\n") {
+            let frame: Vec<u8> = body.drain(..pos + 2).collect();
+            let text = String::from_utf8_lossy(&frame);
+            let mut event = "message";
+            let mut data = String::new();
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    event = v.trim();
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(v.trim_start());
+                } else if let Some(v) = line.strip_prefix("id:") {
+                    if let Ok(id) = v.trim().parse::<u64>() {
+                        last_id = Some(id);
+                    }
+                }
+            }
+            if !data.is_empty() {
+                on_frame(event, &data);
+            }
+        }
+        if body.len() > 1_048_576 {
+            return Err("实时流帧过大，已断开".into());
+        }
     }
 }

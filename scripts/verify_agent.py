@@ -126,12 +126,28 @@ def main():
     print("ok: extract_table structured rows in sidebar")
     shot("13-agent-extract-table.png")
 
-    # Save to bitable, then read back through the daemon API.
+    # Save to bitable: lands in a data fork first (main untouched),
+    # merge it via the fork API (what Console 分叉审查 does), then
+    # read back through the daemon API.
     sidebar_eval("document.getElementById('save-bitable').click(); 'ok'")
     text = wait_for("save result",
-                    lambda: result_text() if "已存入多维表格" in result_text() else None)
+                    lambda: result_text() if "已写入数据分叉" in result_text() else None)
     assert "3 条记录" in text, text
     token = open(os.path.join(DATA_DIR, "master-token")).read().strip()
+    # Main must not contain the agent base yet; merge the open fork.
+    def master_api(method, path, body=None):
+        req = urllib.request.Request(
+            "http://127.0.0.1:8787" + path, method=method,
+            data=json.dumps(body or {}).encode() if method != "GET" else None,
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.load(r)
+    forks = master_api("GET", "/api/forks?project=bitable&status=open")["forks"]
+    assert forks, "agent write did not create an open fork"
+    merged = master_api("POST", f"/api/forks/{forks[0]['id']}/merge", {"strategy": "fail"})
+    assert merged["applied"] == 1, merged
+    print(f"ok: agent fork {forks[0]['id']} merged after review")
     req = urllib.request.Request(
         "http://127.0.0.1:8787/api/projects/bitable/collections/bases",
         headers={"Authorization": f"Bearer {token}"})

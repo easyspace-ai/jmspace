@@ -165,7 +165,7 @@ def main():
     print("ok: generate with app token -> 403")
 
     # 3. Confirm save.
-    sidebar_eval("document.getElementById('draft-save').click(); 'ok'")
+    sidebar_eval("[...document.querySelectorAll('.draft-save:not([disabled])')].pop().click(); 'ok'")
     wait_for("installed", lambda: "已保存" in result_text())
     status, reg = api("/api/apps")
     crm = [a for a in reg["apps"] if a["id"] == "crm"]
@@ -228,10 +228,12 @@ def main():
             app("document.body.innerText") or ""))
         time.sleep(1)  # let shell state follow the tab
         instruction("改一下，加上搜索和备注")
-        wait_for("v2 draft", lambda: "修订版" in result_text()
+        # "修订版" alone also matches the in-progress line
+        # (AI 正在生成修订版…) while the v1 draft card above still
+        # shows 保存到启动器; wait for the v2 draft itself.
+        wait_for("v2 draft", lambda: "v0.1.1" in result_text()
                  and "保存到启动器" in result_text())
-        assert "v0.1.1" in result_text(), result_text()
-        sidebar_eval("document.getElementById('draft-save').click(); 'ok'")
+        sidebar_eval("[...document.querySelectorAll('.draft-save:not([disabled])')].pop().click(); 'ok'")
         wait_for("v2 installed", lambda: "已保存" in result_text()
                  and "回滚上一版" in result_text())
         wait_for("search in v2", lambda: app("!!document.getElementById('search')"))
@@ -241,7 +243,7 @@ def main():
         shot("22-ai-app-revised.png")
 
         # 6. Rollback to v1; data retained.
-        sidebar_eval("document.getElementById('app-rollback').click(); 'ok'")
+        sidebar_eval("[...document.querySelectorAll('.app-rollback:not([disabled])')].pop().click(); 'ok'")
         wait_for("rolled back", lambda: "已回滚" in result_text())
         status, reg = api("/api/apps")
         crm = [a for a in reg["apps"] if a["id"] == "crm"][0]

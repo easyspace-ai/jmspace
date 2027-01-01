@@ -227,7 +227,18 @@ export interface ActivityLogEntry {
 }
 
 export type AutomationTriggerType = 'recordCreated' | 'fieldChanged' | 'schedule';
-export type AutomationActionType = 'updateField' | 'webhook' | 'aiFill';
+export type AutomationActionType =
+  | 'updateField'
+  | 'webhook'
+  | 'aiFill'
+  | 'email'
+  | 'createRecord';
+
+export interface AutomationLogEntry {
+  at: string;
+  ok: boolean;
+  message: string;
+}
 
 export interface AutomationRule {
   id: string;
@@ -246,9 +257,18 @@ export interface AutomationRule {
   actionValue?: string;
   webhookUrl?: string;
   autoDigest?: boolean;
+  // email action
+  emailTo?: string;
+  emailSubject?: string;
+  // createRecord action: insert into target table, primary field
+  // value from actionValue with {{字段名}} template substitution
+  targetTableId?: string;
   lastRunAt?: string;
   lastResult?: string;
   runCount?: number;
+  /** Execution log, newest first, capped at 20 (daemon schedule
+   *  runs append here too). */
+  logs?: AutomationLogEntry[];
 }
 
 export interface BackupSummary {

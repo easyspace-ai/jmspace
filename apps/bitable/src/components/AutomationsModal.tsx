@@ -49,6 +49,8 @@ const ACTION_LABELS: Record<AutomationActionType, string> = {
   updateField: '自动修改字段值',
   aiFill: '触发 AI 字段填充',
   webhook: '发送 Webhook 通知',
+  email: '发送邮件通知',
+  createRecord: '新建记录',
 };
 
 export function AutomationsModal({
@@ -74,6 +76,10 @@ export function AutomationsModal({
   const [draftActionFieldId, setDraftActionFieldId] = useState('');
   const [draftActionValue, setDraftActionValue] = useState('');
   const [draftWebhookUrl, setDraftWebhookUrl] = useState('');
+  const [draftEmailTo, setDraftEmailTo] = useState('');
+  const [draftEmailSubject, setDraftEmailSubject] = useState('');
+  const [draftTargetTableId, setDraftTargetTableId] = useState('');
+  const [openLogsId, setOpenLogsId] = useState<string | null>(null);
   const [draftAutoDigest, setDraftAutoDigest] = useState(false);
   const [digestPreview, setDigestPreview] = useState<string | null>(null);
   const [digestLoading, setDigestLoading] = useState(false);
@@ -99,6 +105,9 @@ export function AutomationsModal({
     } else if (draftAction === 'updateField' && !draftActionFieldId) {
       setFormError('请选择要自动更新的目标字段');
       return;
+    } else if (draftAction === 'email' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(draftEmailTo.trim())) {
+      setFormError('请输入有效的收件人邮箱');
+      return;
     } else if (draftAction === 'aiFill' && !draftActionFieldId) {
       setFormError(
         aiFields.length === 0 ? '该数据表暂无 AI 智能字段' : '请选择要触发的 AI 字段'
@@ -120,9 +129,22 @@ export function AutomationsModal({
       scheduleTime: draftTrigger === 'schedule' ? draftScheduleTime : undefined,
       scheduleDay: draftTrigger === 'schedule' && draftScheduleFreq === 'weekly' ? draftScheduleDay : undefined,
       action: draftAction,
-      actionFieldId: draftAction !== 'webhook' ? draftActionFieldId : undefined,
-      actionValue: draftAction === 'updateField' ? draftActionValue : undefined,
+      actionFieldId:
+        draftAction === 'updateField' || draftAction === 'aiFill'
+          ? draftActionFieldId
+          : undefined,
+      actionValue:
+        draftAction === 'updateField' || draftAction === 'createRecord'
+          ? draftActionValue
+          : undefined,
       webhookUrl: draftAction === 'webhook' ? draftWebhookUrl.trim() : undefined,
+      emailTo: draftAction === 'email' ? draftEmailTo.trim() : undefined,
+      emailSubject:
+        draftAction === 'email' ? draftEmailSubject.trim() || undefined : undefined,
+      targetTableId:
+        draftAction === 'createRecord'
+          ? draftTargetTableId || selectedTable.id
+          : undefined,
       autoDigest:
         draftTrigger === 'schedule' && draftAction === 'webhook' ? draftAutoDigest : undefined,
       runCount: 0,
@@ -132,6 +154,8 @@ export function AutomationsModal({
     setDraftTriggerValue('');
     setDraftActionValue('');
     setDraftWebhookUrl('');
+    setDraftEmailTo('');
+    setDraftEmailSubject('');
     setDraftAutoDigest(false);
   };
 
@@ -228,13 +252,12 @@ export function AutomationsModal({
                 onChange={(e) => {
                   const next = e.target.value as AutomationTriggerType;
                   setDraftTrigger(next);
-                  if (next === 'schedule') setDraftAction('webhook');
                 }}
                 className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
               >
                 <option value="recordCreated">当新增记录时</option>
                 <option value="fieldChanged">当指定字段变更时</option>
-                <option value="schedule">按定时周期（推送摘要）</option>
+                <option value="schedule">按定时周期执行</option>
               </select>
 
               {draftTrigger === 'fieldChanged' && (
@@ -309,9 +332,49 @@ export function AutomationsModal({
                 <option value="updateField">动作：自动修改字段值</option>
                 <option value="aiFill">动作：触发 AI 字段填充</option>
                 <option value="webhook">动作：发送 Webhook</option>
+                <option value="email">动作：发送邮件</option>
+                <option value="createRecord">动作：新建记录</option>
               </select>
 
-              {draftAction === 'webhook' ? (
+              {draftAction === 'email' ? (
+                <>
+                  <input
+                    type="email"
+                    value={draftEmailTo}
+                    onChange={(e) => setDraftEmailTo(e.target.value)}
+                    placeholder="收件人邮箱"
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                  <input
+                    type="text"
+                    value={draftEmailSubject}
+                    onChange={(e) => setDraftEmailSubject(e.target.value)}
+                    placeholder="邮件主题（可选）"
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                </>
+              ) : draftAction === 'createRecord' ? (
+                <>
+                  <select
+                    value={draftTargetTableId || selectedTable?.id || ''}
+                    onChange={(e) => setDraftTargetTableId(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  >
+                    {tables.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        目标表：{t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={draftActionValue}
+                    onChange={(e) => setDraftActionValue(e.target.value)}
+                    placeholder="新记录标题，可用 {{字段名}} 引用触发记录"
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                </>
+              ) : draftAction === 'webhook' ? (
                 <input
                   type="url"
                   value={draftWebhookUrl}
@@ -412,11 +475,13 @@ export function AutomationsModal({
                       return typeof val === 'string' && val.trim() ? val.trim() : r.id;
                     });
                     const statsText = `数据表「${selectedTable.name}」共 ${selectedTable.records.length} 条记录，${selectedTable.fields.length} 个字段。`;
+                    setDigestPreview('');
                     const text = await generateAIDigestApi({
                       baseTitle: selectedTable.name,
                       tableName: selectedTable.name,
                       statsText,
                       recentRows,
+                      onDelta: (partial) => setDigestPreview(partial),
                     });
                     setDigestPreview(text);
                   } catch (err) {
@@ -526,6 +591,12 @@ export function AutomationsModal({
                         动作：{ACTION_LABELS[rule.action]}
                         {actionField ? `（${actionField.name}）` : ''}
                         {rule.autoDigest ? ' · 含 AI 简报' : ''}
+                        {rule.action === 'email' && rule.emailTo
+                          ? `（${rule.emailTo}）`
+                          : ''}
+                        {rule.action === 'createRecord'
+                          ? `（${tables.find((t) => t.id === rule.targetTableId)?.name ?? '本表'}）`
+                          : ''}
                       </span>
                     </div>
 
@@ -534,6 +605,35 @@ export function AutomationsModal({
                         累计执行 {rule.runCount ?? 0} 次
                         {rule.lastRunAt ? ` · 最近：${formatDateTime(rule.lastRunAt)}` : ''}
                         {rule.lastResult ? ` · ${rule.lastResult}` : ''}
+                        {(rule.logs?.length ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenLogsId(openLogsId === rule.id ? null : rule.id)
+                            }
+                            className="ml-2 text-[#245BDB] hover:underline"
+                          >
+                            {openLogsId === rule.id ? '收起日志' : `执行日志 (${rule.logs!.length})`}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {openLogsId === rule.id && (rule.logs?.length ?? 0) > 0 && (
+                      <div className="rounded-md bg-[#F7F8FA] border border-[#EBEDF0] px-3 py-2 space-y-1">
+                        {rule.logs!.map((log, i) => (
+                          <div
+                            key={i}
+                            className="text-[11.5px] font-mono flex gap-2"
+                          >
+                            <span className={log.ok ? 'text-[#157B48]' : 'text-[#C02E2E]'}>
+                              {log.ok ? '✓' : '✗'}
+                            </span>
+                            <span className="text-[#8F959E] shrink-0">
+                              {formatDateTime(log.at)}
+                            </span>
+                            <span className="text-[#4E5969]">{log.message}</span>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </div>

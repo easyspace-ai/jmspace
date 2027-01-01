@@ -14,6 +14,13 @@
 //! `submit_app`, `write_data` and `create_task` only enqueue a
 //! pending item; the user approves or rejects it in the shell
 //! settings page (MCP section), and only approval applies it.
+//! `write_data` additionally lands in a data fork (forks.rs):
+//! the pending item and the fork are one review unit — approval
+//! merges the fork (with conflict detection), rejection
+//! discards it, and a merged fork can be undone per document
+//! from the Console fork-review page. Passing `fork_id` from a
+//! previous write_data appends to the same fork/pending item,
+//! so a multi-write agent run is reviewed as one diff.
 //! Submitted apps pass the exact same validation as AI-generated
 //! apps (permission allowlist — never `functions`/`tasks` — plus
 //! the single-file HTML static check) and are served with the
@@ -29,9 +36,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use jm_contracts::{
-    ApiError, AppManifest, JobCreateRequest, PLAYGROUND_PROJECT, valid_project_id,
-};
+use jm_contracts::{ApiError, AppManifest, JobCreateRequest, PLAYGROUND_PROJECT, valid_project_id};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
@@ -104,6 +109,20 @@ fn audit(state: &AppState, tool: &str, args_summary: &str, ok: bool, result_summ
             truncate(result_summary, 500),
             now_secs()
         ],
+    );
+    // Mirror into the unified log (summaries are already
+    // size-redacted by args_summary / truncate).
+    crate::logs::emit(
+        state,
+        if ok { "info" } else { "warn" },
+        "mcp",
+        None,
+        format!("MCP {tool} {}", if ok { "成功" } else { "失败" }),
+        serde_json::json!({
+            "tool": tool, "ok": ok,
+            "args": truncate(args_summary, 300),
+            "result": truncate(result_summary, 300),
+        }),
     );
     // Keep the log bounded; settings shows the recent tail.
     let _ = db.execute(
@@ -182,14 +201,16 @@ fn pending_list(state: &AppState, only_pending: bool) -> Vec<PendingItem> {
     match rows {
         Ok(rows) => rows
             .flatten()
-            .map(|(id, kind, summary, payload, status, created_at)| PendingItem {
-                id,
-                kind,
-                summary,
-                payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
-                status,
-                created_at,
-            })
+            .map(
+                |(id, kind, summary, payload, status, created_at)| PendingItem {
+                    id,
+                    kind,
+                    summary,
+                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                    status,
+                    created_at,
+                },
+            )
             .collect(),
         Err(_) => Vec::new(),
     }
@@ -198,7 +219,7 @@ fn pending_list(state: &AppState, only_pending: bool) -> Vec<PendingItem> {
 /// Public view of a pending item for the settings page: payload
 /// detail (permissions, target project, value preview) without
 /// dumping whole HTML/documents into the page.
-fn pending_view(item: &PendingItem) -> Value {
+fn pending_view(state: &AppState, item: &PendingItem) -> Value {
     let p = &item.payload;
     let detail = match item.kind.as_str() {
         "app_submit" => json!({
@@ -220,6 +241,10 @@ fn pending_view(item: &PendingItem) -> Value {
                     .map(|v| v.to_string()).unwrap_or_default(),
                 300,
             ),
+            "fork_id": p.get("fork_id"),
+            "fork": p.get("fork_id").and_then(|v| v.as_str())
+                .and_then(|id| crate::forks::get_fork(state, id))
+                .map(|f| crate::forks::diff_view(state, &f)),
         }),
         "task_create" => json!({
             "project": p.get("project"),
@@ -240,12 +265,7 @@ fn pending_view(item: &PendingItem) -> Value {
     })
 }
 
-fn enqueue(
-    state: &AppState,
-    kind: &str,
-    summary: &str,
-    payload: &Value,
-) -> Result<String, String> {
+fn enqueue(state: &AppState, kind: &str, summary: &str, payload: &Value) -> Result<String, String> {
     ensure_tables(state);
     let db = state.system_db.lock().expect("system db");
     let count: i64 = db
@@ -279,9 +299,7 @@ fn require_project(state: &AppState, project: &str) -> Result<(), String> {
     if !valid_project_id(project) {
         return Err(format!("project id 不合法：{project:?}"));
     }
-    if project == PLAYGROUND_PROJECT
-        || state.manifests().iter().any(|m| m.id == project)
-    {
+    if project == PLAYGROUND_PROJECT || state.manifests().iter().any(|m| m.id == project) {
         Ok(())
     } else {
         Err(format!(
@@ -325,7 +343,7 @@ fn tool_app_status(state: &AppState, headers: &HeaderMap, args: &Value) -> Resul
             i.kind == "app_submit"
                 && i.payload.pointer("/manifest/id").and_then(|v| v.as_str()) == Some(app_id)
         })
-        .map(pending_view)
+        .map(|i| pending_view(state, i))
         .collect();
     match state.manifests().into_iter().find(|m| m.id == app_id) {
         Some(m) => {
@@ -352,7 +370,10 @@ fn tool_app_status(state: &AppState, headers: &HeaderMap, args: &Value) -> Resul
 fn tool_submit_app(state: &AppState, args: &Value) -> Result<Value, String> {
     // Accept {manifest: {...}, html} or flat fields; the skill
     // teaches the manifest+html shape.
-    let manifest_in = args.get("manifest").cloned().unwrap_or_else(|| args.clone());
+    let manifest_in = args
+        .get("manifest")
+        .cloned()
+        .unwrap_or_else(|| args.clone());
     let html = args
         .get("html")
         .and_then(|v| v.as_str())
@@ -376,8 +397,7 @@ fn tool_submit_app(state: &AppState, args: &Value) -> Result<Value, String> {
     let existing = scan_manifests(&user_apps_dir(state))
         .into_iter()
         .find(|m| m.id == id);
-    let (mut manifest, html) =
-        validate_generated(&candidate, &builtin_ids, existing.as_ref())?;
+    let (mut manifest, html) = validate_generated(&candidate, &builtin_ids, existing.as_ref())?;
     manifest.source = "mcp".to_string();
     // A newer submission for the same app supersedes an undecided
     // older one, so the queue never holds two versions to choose.
@@ -437,17 +457,30 @@ fn tool_read_data(state: &AppState, args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .ok_or("read_data 需要 project")?;
     require_project(state, project)?;
+    let fork_id = args.get("fork_id").and_then(|v| v.as_str());
+    if let Some(id) = fork_id {
+        let fork =
+            crate::forks::get_fork(state, id).ok_or_else(|| format!("fork_id「{id}」不存在"))?;
+        if fork.project != project {
+            return Err("fork_id 与 project 不一致".into());
+        }
+    }
     let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("kv");
     let result = match kind {
         "kv" => match args.get("key").and_then(|v| v.as_str()) {
             Some(key) => {
+                if let Some(id) = fork_id {
+                    if let Some(view) = crate::forks::fork_overlay(state, id, "kv", "", key) {
+                        return Ok(cap_read(json!({
+                            "project": project, "key": key, "fork_id": id, "value": view,
+                        })));
+                    }
+                }
                 let raw = state
                     .with_db(project, |conn| {
-                        conn.query_row(
-                            "SELECT value FROM kv WHERE key = ?1",
-                            [key],
-                            |row| row.get::<_, String>(0),
-                        )
+                        conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
+                            row.get::<_, String>(0)
+                        })
                         .optional()
                         .map_err(|e| e.to_string())
                     })
@@ -486,6 +519,16 @@ fn tool_read_data(state: &AppState, args: &Value) -> Result<Value, String> {
             }
             match args.get("id").and_then(|v| v.as_str()) {
                 Some(id) => {
+                    if let Some(fid) = fork_id {
+                        if let Some(view) =
+                            crate::forks::fork_overlay(state, fid, "doc", collection, id)
+                        {
+                            return Ok(cap_read(json!({
+                                "project": project, "collection": collection, "id": id,
+                                "fork_id": fid, "document": view,
+                            })));
+                        }
+                    }
                     let raw = state
                         .with_db(project, |conn| {
                             conn.query_row(
@@ -520,10 +563,9 @@ fn tool_read_data(state: &AppState, args: &Value) -> Result<Value, String> {
                                 )
                                 .map_err(|e| e.to_string())?;
                             let rows = stmt
-                                .query_map(
-                                    rusqlite::params![collection, limit as i64],
-                                    |row| row.get::<_, String>(0),
-                                )
+                                .query_map(rusqlite::params![collection, limit as i64], |row| {
+                                    row.get::<_, String>(0)
+                                })
                                 .map_err(|e| e.to_string())?;
                             rows.map(|r| {
                                 r.map_err(|e| e.to_string()).map(|raw| {
@@ -540,7 +582,11 @@ fn tool_read_data(state: &AppState, args: &Value) -> Result<Value, String> {
                 }
             }
         }
-        other => return Err(format!("read_data kind 只能是 kv/collection，收到 {other:?}")),
+        other => {
+            return Err(format!(
+                "read_data kind 只能是 kv/collection，收到 {other:?}"
+            ));
+        }
     };
     Ok(cap_read(result))
 }
@@ -559,14 +605,20 @@ fn tool_write_data(state: &AppState, args: &Value) -> Result<Value, String> {
         .to_string();
     let summary = match op.as_str() {
         "kv_put" => {
-            let key = args.get("key").and_then(|v| v.as_str()).ok_or("kv_put 需要 key")?;
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or("kv_put 需要 key")?;
             if args.get("value").is_none() {
                 return Err("kv_put 需要 value（任意 JSON）".into());
             }
             format!("写 {project} 的 KV「{key}」")
         }
         "kv_delete" => {
-            let key = args.get("key").and_then(|v| v.as_str()).ok_or("kv_delete 需要 key")?;
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or("kv_delete 需要 key")?;
             format!("删 {project} 的 KV「{key}」")
         }
         "doc_put" => {
@@ -577,7 +629,9 @@ fn tool_write_data(state: &AppState, args: &Value) -> Result<Value, String> {
             if !valid_project_id(collection) {
                 return Err(format!("collection 名不合法：{collection:?}"));
             }
-            let doc = args.get("document").ok_or("doc_put 需要 document（JSON 对象）")?;
+            let doc = args
+                .get("document")
+                .ok_or("doc_put 需要 document（JSON 对象）")?;
             if !doc.is_object() {
                 return Err("document 必须是 JSON 对象".into());
             }
@@ -593,7 +647,10 @@ fn tool_write_data(state: &AppState, args: &Value) -> Result<Value, String> {
                 .get("collection")
                 .and_then(|v| v.as_str())
                 .ok_or("doc_delete 需要 collection")?;
-            let id = args.get("id").and_then(|v| v.as_str()).ok_or("doc_delete 需要 id")?;
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or("doc_delete 需要 id")?;
             format!("删 {project} 的文档 {collection}/{id}")
         }
         other => {
@@ -605,12 +662,69 @@ fn tool_write_data(state: &AppState, args: &Value) -> Result<Value, String> {
     if args.to_string().len() > 200_000 {
         return Err("写入内容过大（>200KB）".into());
     }
-    let pending_id = enqueue(state, "data_write", &summary, args)?;
+    // Fork flow: the write lands in a data fork immediately,
+    // main data is untouched. The pending item and the fork are
+    // the same review unit — approval merges, rejection
+    // discards. fork_id appends to an existing open fork so a
+    // multi-write run is reviewed as one diff / one pending item.
+    let (fork_id, reused) = match args.get("fork_id").and_then(|v| v.as_str()) {
+        Some(id) => {
+            let fork = crate::forks::get_fork(state, id)
+                .ok_or_else(|| format!("fork_id「{id}」不存在"))?;
+            if fork.project != project {
+                return Err(format!(
+                    "fork_id「{id}」属于 project「{}」，与本次写入不一致",
+                    fork.project
+                ));
+            }
+            if fork.status != "open" {
+                return Err(format!(
+                    "分叉已{}，不能追加写入；不带 fork_id 重新 write_data",
+                    fork.status
+                ));
+            }
+            (id.to_string(), true)
+        }
+        None => {
+            let fork = crate::forks::create_fork(state, &project, "mcp", &summary)?;
+            (fork.id, false)
+        }
+    };
+    let diff = crate::forks::fork_write(state, &fork_id, args)?;
+    let mut payload = args.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("fork_id".to_string(), json!(fork_id));
+    }
+    let pending_id = if reused {
+        // Reuse the still-pending item for this fork.
+        let existing = pending_list(state, true).into_iter().find(|i| {
+            i.kind == "data_write"
+                && i.payload.get("fork_id").and_then(|v| v.as_str()) == Some(&fork_id)
+        });
+        match existing {
+            Some(item) => {
+                let db = state.system_db.lock().expect("system db");
+                let _ = db.execute(
+                    "UPDATE mcp_pending SET summary = ?2 WHERE id = ?1",
+                    rusqlite::params![
+                        item.id,
+                        format!("分叉写入 {}（{} 处变更）", project, diff["change_count"])
+                    ],
+                );
+                item.id
+            }
+            None => enqueue(state, "data_write", &summary, &payload)?,
+        }
+    } else {
+        enqueue(state, "data_write", &summary, &payload)?
+    };
     Ok(json!({
         "status": "pending_approval",
         "pending_id": pending_id,
+        "fork_id": fork_id,
         "summary": summary,
-        "next_step": "数据尚未写入。请让用户在 jmspace 设置 → MCP 区批准后才落盘；批准前 read_data 读到的仍是旧值。",
+        "diff": diff,
+        "next_step": "已写入数据分叉，主数据未变。请让用户在 jmspace 设置 → MCP 区（或 Console「分叉审查」）看 diff 后批准合并；批准前 read_data 读主数据仍是旧值，read_data 带 fork_id 可读分叉视图。后续写入带上 fork_id 可追加到同一分叉一起审查。合并后可在 Console 逐文档 undo。",
     }))
 }
 
@@ -637,7 +751,11 @@ fn tool_create_task(state: &AppState, args: &Value) -> Result<Value, String> {
     crate::tasks::validate_job(&job.name, &job.kind, &job.schedule, &job.params)?;
     let summary = format!(
         "为 {project} 创建{}任务「{}」",
-        if job.kind == "crawl" { "爬虫" } else { "函数" },
+        if job.kind == "crawl" {
+            "爬虫"
+        } else {
+            "函数"
+        },
         job.name
     );
     let payload = json!({
@@ -653,7 +771,12 @@ fn tool_create_task(state: &AppState, args: &Value) -> Result<Value, String> {
     }))
 }
 
-fn dispatch(state: &AppState, headers: &HeaderMap, tool: &str, args: &Value) -> Result<Value, String> {
+fn dispatch(
+    state: &AppState,
+    headers: &HeaderMap,
+    tool: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match tool {
         "list_apps" => tool_list_apps(state, headers),
         "app_status" => tool_app_status(state, headers, args),
@@ -696,7 +819,13 @@ pub(crate) async fn mcp_call(
     }
     match dispatch(&state, &headers, &tool, &args) {
         Ok(result) => {
-            audit(&state, &tool, &summary, true, &truncate(&result.to_string(), 300));
+            audit(
+                &state,
+                &tool,
+                &summary,
+                true,
+                &truncate(&result.to_string(), 300),
+            );
             Json(json!({ "ok": true, "result": result }))
         }
         Err(e) => {
@@ -710,7 +839,10 @@ pub(crate) async fn mcp_call(
 /// pending queue, recent audit records.
 pub(crate) async fn mcp_status(State(state): State<AppState>) -> Json<Value> {
     ensure_tables(&state);
-    let pending: Vec<Value> = pending_list(&state, true).iter().map(pending_view).collect();
+    let pending: Vec<Value> = pending_list(&state, true)
+        .iter()
+        .map(|i| pending_view(&state, i))
+        .collect();
     let audit_rows: Vec<Value> = {
         let db = state.system_db.lock().expect("system db");
         let mut out = Vec::new();
@@ -771,7 +903,11 @@ pub(crate) async fn mcp_config(
         "mcp_config",
         &format!("enabled={enabled}"),
         true,
-        if enabled { "MCP 已开启" } else { "MCP 已关闭" },
+        if enabled {
+            "MCP 已开启"
+        } else {
+            "MCP 已关闭"
+        },
     );
     Ok(Json(json!({ "enabled": enabled })))
 }
@@ -780,10 +916,9 @@ fn apply_pending(state: &AppState, item: &PendingItem) -> Result<String, String>
     let p = &item.payload;
     match item.kind.as_str() {
         "app_submit" => {
-            let manifest: AppManifest = serde_json::from_value(
-                p.get("manifest").cloned().ok_or("待批准项缺 manifest")?,
-            )
-            .map_err(|e| format!("manifest 损坏：{e}"))?;
+            let manifest: AppManifest =
+                serde_json::from_value(p.get("manifest").cloned().ok_or("待批准项缺 manifest")?)
+                    .map_err(|e| format!("manifest 损坏：{e}"))?;
             let html = p
                 .get("html")
                 .and_then(|v| v.as_str())
@@ -818,40 +953,37 @@ fn apply_pending(state: &AppState, item: &PendingItem) -> Result<String, String>
                 "APP「{}」v{} 已安装{}，权限已批准",
                 checked.name,
                 checked.version,
-                if backup { "（旧版已备份，可回滚）" } else { "" }
+                if backup {
+                    "（旧版已备份，可回滚）"
+                } else {
+                    ""
+                }
             ))
         }
         "data_write" => {
-            let project = p.get("project").and_then(|v| v.as_str()).ok_or("缺 project")?;
+            if let Some(fork_id) = p.get("fork_id").and_then(|v| v.as_str()) {
+                let merged = crate::forks::merge_fork(state, fork_id, "fail")?;
+                return Ok(format!(
+                    "分叉已合并（{} 处变更生效）：{}。如需撤销，Console「分叉审查」可逐文档 undo。",
+                    merged["applied"], item.summary
+                ));
+            }
+            let project = p
+                .get("project")
+                .and_then(|v| v.as_str())
+                .ok_or("缺 project")?;
             require_project(state, project)?;
             let op = p.get("op").and_then(|v| v.as_str()).unwrap_or_default();
             let map_err = |e: (StatusCode, Json<ApiError>)| e.1.0.error;
             match op {
                 "kv_put" => {
                     let key = p.get("key").and_then(|v| v.as_str()).ok_or("缺 key")?;
-                    let raw = p.get("value").ok_or("缺 value")?.to_string();
-                    state
-                        .with_db(project, |conn| {
-                            conn.execute(
-                                "INSERT INTO kv (key, value) VALUES (?1, ?2)
-                                 ON CONFLICT(key) DO UPDATE SET value = ?2,
-                                     updated_at = unixepoch()",
-                                rusqlite::params![key, raw],
-                            )
-                            .map_err(|e| e.to_string())?;
-                            Ok(())
-                        })
-                        .map_err(map_err)?;
+                    let value = p.get("value").ok_or("缺 value")?;
+                    crate::kv_set(state, project, key, value, None).map_err(map_err)?;
                 }
                 "kv_delete" => {
                     let key = p.get("key").and_then(|v| v.as_str()).ok_or("缺 key")?;
-                    state
-                        .with_db(project, |conn| {
-                            conn.execute("DELETE FROM kv WHERE key = ?1", [key])
-                                .map_err(|e| e.to_string())?;
-                            Ok(())
-                        })
-                        .map_err(map_err)?;
+                    crate::kv_remove(state, project, key, None).map_err(map_err)?;
                 }
                 "doc_put" => {
                     let collection = p
@@ -872,23 +1004,17 @@ fn apply_pending(state: &AppState, item: &PendingItem) -> Result<String, String>
                         .and_then(|v| v.as_str())
                         .ok_or("缺 collection")?;
                     let id = p.get("id").and_then(|v| v.as_str()).ok_or("缺 id")?;
-                    state
-                        .with_db(project, |conn| {
-                            conn.execute(
-                                "DELETE FROM documents WHERE collection = ?1 AND id = ?2",
-                                rusqlite::params![collection, id],
-                            )
-                            .map_err(|e| e.to_string())?;
-                            Ok(())
-                        })
-                        .map_err(map_err)?;
+                    crate::remove_doc(state, project, collection, id, None).map_err(map_err)?;
                 }
                 other => return Err(format!("未知 data_write op {other:?}")),
             }
             Ok(format!("数据写入已落盘：{}", item.summary))
         }
         "task_create" => {
-            let project = p.get("project").and_then(|v| v.as_str()).ok_or("缺 project")?;
+            let project = p
+                .get("project")
+                .and_then(|v| v.as_str())
+                .ok_or("缺 project")?;
             require_project(state, project)?;
             let job: JobCreateRequest =
                 serde_json::from_value(p.get("job").cloned().ok_or("缺 job")?)
@@ -926,7 +1052,14 @@ pub(crate) async fn mcp_pending_decision(
                 return Err(err(StatusCode::BAD_REQUEST, &format!("批准执行失败：{e}")));
             }
         },
-        "reject" => ("rejected", "已拒绝，未生效".to_string()),
+        "reject" => {
+            if item.kind == "data_write" {
+                if let Some(fork_id) = item.payload.get("fork_id").and_then(|v| v.as_str()) {
+                    let _ = crate::forks::reject_fork(&state, fork_id);
+                }
+            }
+            ("rejected", "已拒绝，分叉已丢弃，未生效".to_string())
+        }
         other => {
             return Err(err(
                 StatusCode::BAD_REQUEST,

@@ -9,26 +9,48 @@
   body {
     font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
     background: linear-gradient(160deg, #f8fafd 0%, #e8eef7 100%);
-    color: #202124; min-height: 100vh; padding: 36px 20px 48px;
+    color: #202124; min-height: 100vh; padding: 32px 20px 48px;
   }
-  .wrap { max-width: 760px; margin: 0 auto; }
+  .wrap { max-width: 1020px; margin: 0 auto; }
   h1 { font-size: 26px; font-weight: 700; display: flex; align-items: center; gap: 12px; }
   h1 .icon {
     width: 40px; height: 40px; border-radius: 11px; background: #188038; color: #fff;
     display: flex; align-items: center; justify-content: center; font-size: 20px;
   }
-  .sub { color: #5f6368; font-size: 13px; margin: 8px 0 20px; }
-  #banner {
-    display: none; background: #fce8e6; color: #a50e0e; border-radius: 11px;
-    padding: 11px 16px; font-size: 13px; margin-bottom: 14px; line-height: 1.6;
+  .sub { color: #5f6368; font-size: 13px; margin: 8px 0 16px; }
+  #banner, #reminder-banner {
+    display: none; border-radius: 11px; padding: 11px 16px; font-size: 13px;
+    margin-bottom: 14px; line-height: 1.6;
   }
+  #banner { background: #fce8e6; color: #a50e0e; }
+  #reminder-banner { background: #fef7e0; color: #7a4d00; border: 1px solid #f5d67b; }
+  #reminder-banner button { margin-left: 10px; padding: 3px 12px; font-size: 12px; }
+  .layout { display: flex; gap: 16px; align-items: flex-start; }
+  .side { width: 200px; flex: none; }
+  .main-col { flex: 1; min-width: 0; }
   .card {
     background: #fff; border-radius: 16px; box-shadow: 0 1px 3px rgba(60,64,67,.15);
-    padding: 20px 22px;
+    padding: 18px 20px;
   }
-  .add { display: flex; gap: 8px; flex-wrap: wrap; }
+  .side h3 { font-size: 13px; color: #5f6368; margin-bottom: 10px; }
+  .list-item {
+    display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 9px;
+    cursor: pointer; font-size: 14px;
+  }
+  .list-item:hover { background: #f1f5fb; }
+  .list-item.active { background: #e6f4ea; font-weight: 600; }
+  .list-item .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .list-item .cnt { margin-left: auto; font-size: 12px; color: #80868b; }
+  .list-item .del-list { display: none; padding: 2px 7px; font-size: 11px; }
+  .list-item:hover .del-list { display: block; }
+  .add-list { display: flex; gap: 6px; margin-top: 12px; }
+  .add-list input {
+    flex: 1; min-width: 0; border: 1px solid #d5dbe6; border-radius: 8px;
+    padding: 7px 9px; font-size: 13px; outline: none;
+  }
+  .add { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .add input[type=text] {
-    flex: 1; min-width: 200px; border: 1px solid #d5dbe6; border-radius: 9px;
+    flex: 1; min-width: 180px; border: 1px solid #d5dbe6; border-radius: 9px;
     padding: 10px 13px; font-size: 14px; outline: none;
   }
   .add input[type=text]:focus { border-color: #188038; }
@@ -36,6 +58,7 @@
     border: 1px solid #d5dbe6; border-radius: 9px; padding: 9px 10px;
     font-size: 13px; background: #fff; color: #202124; outline: none;
   }
+  .add label { font-size: 13px; color: #5f6368; display: flex; gap: 5px; align-items: center; cursor: pointer; }
   button {
     border: none; border-radius: 9px; padding: 9px 16px; font-size: 13px;
     cursor: pointer; background: #eef1f6; color: #202124; white-space: nowrap;
@@ -43,9 +66,9 @@
   button:hover { background: #e2e8f2; }
   button.primary { background: #188038; color: #fff; font-weight: 600; }
   button.primary:hover { background: #146c2e; }
-  .stats { display: flex; gap: 10px; margin: 18px 0; flex-wrap: wrap; }
+  .stats { display: flex; gap: 10px; margin: 16px 0; flex-wrap: wrap; }
   .stat {
-    flex: 1; min-width: 120px; background: #fff; border-radius: 14px;
+    flex: 1; min-width: 110px; background: #fff; border-radius: 14px;
     box-shadow: 0 1px 3px rgba(60,64,67,.12); padding: 14px 18px;
   }
   .stat .n { font-size: 24px; font-weight: 700; }
@@ -56,13 +79,18 @@
   .filters .spacer { flex: 1; }
   .filters .hint { font-size: 12px; color: #80868b; }
   .task {
-    display: flex; align-items: center; gap: 12px; padding: 13px 6px;
-    border-bottom: 1px solid #eef1f6;
+    display: flex; align-items: center; gap: 10px; padding: 12px 6px;
+    border-bottom: 1px solid #eef1f6; background: #fff;
   }
   .task:last-child { border-bottom: none; }
+  .task.subtask { margin-left: 38px; padding: 8px 6px; border-bottom-style: dashed; }
+  .task.dragging { opacity: .45; }
+  .task.drag-over { box-shadow: inset 0 2px 0 #188038; }
+  .drag-handle { cursor: grab; color: #bdc1c6; flex: none; user-select: none; padding: 2px; }
   .task input[type=checkbox] { width: 19px; height: 19px; accent-color: #188038; cursor: pointer; flex: none; }
   .task .main { flex: 1; min-width: 0; }
   .task .t { font-size: 15px; word-break: break-all; }
+  .task.subtask .t { font-size: 14px; }
   .task.done .t { color: #9aa0a6; text-decoration: line-through; }
   .task .meta { font-size: 12px; color: #80868b; margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap; }
   .task .meta .overdue { color: #d93025; font-weight: 600; }
@@ -71,19 +99,57 @@
   .badge.high { background: #fce8e6; color: #a50e0e; }
   .badge.normal { background: #e8f0fe; color: #174ea6; }
   .badge.low { background: #f1f3f4; color: #5f6368; }
-  .task .ops { display: flex; gap: 4px; flex: none; }
-  .task .ops button { padding: 6px 10px; font-size: 12px; background: transparent; color: #5f6368; }
+  .task .ops { display: flex; gap: 2px; flex: none; }
+  .task .ops button { padding: 6px 8px; font-size: 12px; background: transparent; color: #5f6368; }
   .task .ops button:hover { background: #eef1f6; }
   .task .ops button.del:hover { background: #fce8e6; color: #a50e0e; }
-  .task .edit-row { display: flex; gap: 8px; flex: 1; flex-wrap: wrap; }
-  .task .edit-row input[type=text] {
-    flex: 1; min-width: 160px; border: 1px solid #d5dbe6; border-radius: 8px;
+  .task .edit-row, .sub-add-row { display: flex; gap: 8px; flex: 1; flex-wrap: wrap; align-items: center; }
+  .sub-add-row { margin-left: 38px; padding: 8px 6px; border-bottom: 1px dashed #eef1f6; }
+  .task .edit-row input[type=text], .sub-add-row input[type=text] {
+    flex: 1; min-width: 150px; border: 1px solid #d5dbe6; border-radius: 8px;
     padding: 7px 10px; font-size: 14px; outline: none;
   }
   .task .edit-row select, .task .edit-row input[type=date] {
     border: 1px solid #d5dbe6; border-radius: 8px; padding: 6px 8px; font-size: 13px; background: #fff;
   }
+  .task .edit-row label { font-size: 12px; color: #5f6368; display: flex; gap: 4px; align-items: center; }
   .empty { color: #80868b; font-size: 14px; text-align: center; padding: 40px 16px; line-height: 1.7; }
+  /* calendar */
+  .cal-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .cal-head .ym { font-size: 17px; font-weight: 700; }
+  .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
+  .cal-dow { font-size: 12px; color: #80868b; text-align: center; padding: 4px 0; }
+  .cal-cell {
+    min-height: 86px; border: 1px solid #eef1f6; border-radius: 10px; padding: 6px;
+    font-size: 12px; cursor: pointer; overflow: hidden;
+  }
+  .cal-cell:hover { border-color: #b7d8c0; }
+  .cal-cell.other { opacity: .38; }
+  .cal-cell.today { border-color: #188038; background: #f2fbf4; }
+  .cal-cell.selected { outline: 2px solid #188038; }
+  .cal-cell .d { font-weight: 600; margin-bottom: 4px; }
+  .cal-chip {
+    display: block; border-radius: 6px; padding: 2px 6px; margin-bottom: 3px;
+    background: #e6f4ea; color: #146c2e; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; font-size: 11px;
+  }
+  .cal-chip.overdue { background: #fce8e6; color: #a50e0e; }
+  .cal-chip.done { background: #f1f3f4; color: #9aa0a6; text-decoration: line-through; }
+  .cal-more { color: #80868b; font-size: 11px; }
+  /* reminder settings */
+  #settings-panel { display: none; margin-top: 16px; }
+  #settings-panel h3 { font-size: 15px; margin-bottom: 6px; }
+  #settings-panel p { font-size: 13px; color: #5f6368; line-height: 1.7; margin-bottom: 12px; }
+  .set-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .set-row input[type=text], .set-row input[type=email], .set-row input[type=url] {
+    flex: 1; min-width: 220px; border: 1px solid #d5dbe6; border-radius: 9px;
+    padding: 9px 12px; font-size: 13px; outline: none;
+  }
+  .set-row .st { font-size: 12px; color: #80868b; }
+  @media (max-width: 760px) {
+    .layout { flex-direction: column; }
+    .side { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -91,59 +157,120 @@
   <h1><span class="icon">✅</span>待办</h1>
   <p class="sub" id="sub">任务清单 · 数据存 jmspace 底座</p>
   <div id="banner"></div>
-  <div class="card">
-    <form class="add" id="add-form">
-      <input type="text" id="new-title" placeholder="要做什么？回车添加" autocomplete="off">
-      <select id="new-priority" title="优先级">
-        <option value="high">高优先级</option>
-        <option value="normal" selected>普通</option>
-        <option value="low">低优先级</option>
-      </select>
-      <input type="date" id="new-due" title="截止日期">
-      <button type="submit" class="primary" id="add-btn">添加</button>
-    </form>
+  <div id="reminder-banner"></div>
+  <div class="layout">
+    <div class="side card">
+      <h3>清单</h3>
+      <div id="lists"></div>
+      <form class="add-list" id="add-list-form">
+        <input type="text" id="new-list" placeholder="新建清单" autocomplete="off">
+        <button type="submit">＋</button>
+      </form>
+    </div>
+    <div class="main-col">
+      <div class="card">
+        <form class="add" id="add-form">
+          <input type="text" id="new-title" placeholder="要做什么？回车添加" autocomplete="off">
+          <select id="new-priority" title="优先级">
+            <option value="high">高优先级</option>
+            <option value="normal" selected>普通</option>
+            <option value="low">低优先级</option>
+          </select>
+          <input type="date" id="new-due" title="截止日期">
+          <select id="new-repeat" title="重复">
+            <option value="">不重复</option>
+            <option value="daily">每天</option>
+            <option value="weekly">每周</option>
+            <option value="monthly">每月</option>
+          </select>
+          <label title="到期当天由底座定时任务生成提醒"><input type="checkbox" id="new-remind">到期提醒</label>
+          <button type="submit" class="primary" id="add-btn">添加</button>
+        </form>
+      </div>
+      <div class="stats" id="stats"></div>
+      <div class="filters">
+        <button data-filter="all" class="active">全部</button>
+        <button data-filter="open">未完成</button>
+        <button data-filter="done">已完成</button>
+        <button data-filter="overdue">已逾期</button>
+        <span class="spacer"></span>
+        <span class="hint" id="hint"></span>
+        <button id="view-list" class="active">列表</button>
+        <button id="view-cal">日历</button>
+        <button id="settings-btn">提醒设置</button>
+        <button id="clear-done">清除已完成</button>
+      </div>
+      <div class="card" id="list-card"><div id="list"></div></div>
+      <div class="card" id="cal-card" style="display:none"></div>
+      <div class="card" id="settings-panel">
+        <h3>到期提醒</h3>
+        <p>底座每 5 分钟扫描一次到期任务（任务引擎定时函数），生成提醒记录：
+          本页横幅 + 浏览器通知；配置 webhook 后提醒会推送到你的 URL
+          （document.created 事件）；填写提醒邮箱后发送到期汇总
+          （需在 Console「消息」页配置 SMTP）。任务需勾选「到期提醒」且有截止日期。</p>
+        <div class="set-row">
+          <button id="notify-btn">开启浏览器通知</button>
+          <span class="st" id="notify-state"></span>
+          <button id="check-now-btn">立即检查提醒</button>
+          <span class="st" id="check-state"></span>
+        </div>
+        <div class="set-row">
+          <input type="email" id="reminder-email" placeholder="提醒邮箱（可选）">
+          <button id="save-email-btn">保存邮箱</button>
+          <span class="st" id="email-state"></span>
+        </div>
+        <div class="set-row">
+          <input type="url" id="webhook-url" placeholder="Webhook URL（可选，如 https://example.com/hook）">
+          <button id="save-webhook-btn">订阅提醒推送</button>
+          <span class="st" id="webhook-state"></span>
+        </div>
+        <div id="webhook-list"></div>
+      </div>
+    </div>
   </div>
-  <div class="stats" id="stats"></div>
-  <div class="filters">
-    <button data-filter="all" class="active">全部</button>
-    <button data-filter="open">未完成</button>
-    <button data-filter="done">已完成</button>
-    <button data-filter="overdue">已逾期</button>
-    <span class="spacer"></span>
-    <span class="hint" id="hint"></span>
-    <button id="clear-done">清除已完成</button>
-  </div>
-  <div class="card" id="list-card"><div id="list"></div></div>
 </div>
 <script>
   // Data goes through the daemon collections API with the capability
   // token the daemon injected into this page (window.__JM_APP__).
   var app = window.__JM_APP__ || {};
   var project = app.project || 'todo';
-  var API = location.origin + '/api/projects/' + encodeURIComponent(project) + '/collections/tasks';
-  function api(path, opts) {
+  var ROOT = location.origin + '/api/projects/' + encodeURIComponent(project);
+  function req(path, opts) {
     opts = opts || {};
     opts.headers = Object.assign({ 'content-type': 'application/json' },
       app.token ? { authorization: 'Bearer ' + app.token } : {});
-    return fetch(API + path, opts).then(function (res) {
+    return fetch(ROOT + path, opts).then(function (res) {
       if (!res.ok) return res.text().then(function (t) { throw new Error('底座 ' + res.status + '：' + t); });
       return res.status === 204 ? null : res.json();
     });
   }
+  function col(name) { return '/collections/' + encodeURIComponent(name); }
+  function api(path, opts) { return req(col('tasks') + path, opts); }
 
-  var tasks = [], filter = 'all', editingId = null;
+  var tasks = [], lists = [], reminders = [], settings = {};
+  var filter = 'all', editingId = null, subAddFor = null;
+  var activeList = null; // null = all lists
+  var view = 'list';
+  var calCursor = null; // {y, m} month shown
+  var calSelected = null; // YYYY-MM-DD
+  var dragId = null;
   var $ = function (id) { return document.getElementById(id); };
   var PRI = { high: '高', normal: '普通', low: '低' };
   var PRI_ORDER = { high: 0, normal: 1, low: 2 };
+  var REPEAT = { daily: '每天', weekly: '每周', monthly: '每月' };
+  var LIST_COLORS = ['#188038', '#1a73e8', '#e8710a', '#9334e6', '#d93025', '#00838f', '#b06000'];
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
     });
   }
-  function todayStr() {
-    var d = new Date(), pad = function (n) { return (n < 10 ? '0' : '') + n; };
-    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtDate(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function todayStr() { return fmtDate(new Date()); }
+  function parseDate(s) {
+    var p = String(s || '').split('-');
+    return new Date(+p[0], (+p[1] || 1) - 1, +p[2] || 1);
   }
   function showError(e) {
     var b = $('banner');
@@ -152,94 +279,291 @@
   }
   function clearError() { $('banner').style.display = 'none'; }
   function isOverdue(t) { return !t.done && t.due && t.due < todayStr(); }
+  function newId(prefix) {
+    return prefix + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  }
+  function nextDue(due, repeat) {
+    var d = due ? parseDate(due) : new Date();
+    if (repeat === 'daily') d.setDate(d.getDate() + 1);
+    else if (repeat === 'weekly') d.setDate(d.getDate() + 7);
+    else if (repeat === 'monthly') {
+      var day = d.getDate();
+      d.setDate(1); d.setMonth(d.getMonth() + 1);
+      var last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+      d.setDate(Math.min(day, last));
+    }
+    // Completing late must not spawn an already-overdue next round:
+    // keep advancing until the next due is in the future.
+    var guard = 0;
+    while (fmtDate(d) <= todayStr() && guard++ < 400) {
+      if (repeat === 'daily') d.setDate(d.getDate() + 1);
+      else if (repeat === 'weekly') d.setDate(d.getDate() + 7);
+      else if (repeat === 'monthly') d.setMonth(d.getMonth() + 1);
+      else break;
+    }
+    return fmtDate(d);
+  }
 
   function save(t) {
     t.updated_at = Date.now();
     return api('/' + encodeURIComponent(t.id), { method: 'PUT', body: JSON.stringify(t) })
       .then(clearError).catch(showError);
   }
-
-  function visible() {
-    var items = tasks.filter(function (t) {
-      if (filter === 'open') return !t.done;
-      if (filter === 'done') return t.done;
-      if (filter === 'overdue') return isOverdue(t);
-      return true;
-    });
-    return items.sort(function (a, b) {
+  function childrenOf(id) {
+    return tasks.filter(function (t) { return t.parent_id === id; })
+      .sort(function (a, b) { return (a.sort || 0) - (b.sort || 0) || (a.created_at || 0) - (b.created_at || 0); });
+  }
+  function inActiveList(t) { return !activeList || (t.list || null) === activeList; }
+  function matchesFilter(t) {
+    if (filter === 'open') return !t.done;
+    if (filter === 'done') return t.done;
+    if (filter === 'overdue') return isOverdue(t);
+    return true;
+  }
+  function topLevel() {
+    return tasks.filter(function (t) {
+      if (t.parent_id) return false;
+      if (!inActiveList(t)) return false;
+      // A parent stays visible when any subtask matches the filter.
+      return matchesFilter(t) || childrenOf(t.id).some(matchesFilter);
+    }).sort(function (a, b) {
       if (!!a.done !== !!b.done) return a.done ? 1 : -1;
+      var sa = a.sort != null ? a.sort : 1e15, sb = b.sort != null ? b.sort : 1e15;
+      if (sa !== sb) return sa - sb;
       var pa = PRI_ORDER[a.priority] != null ? PRI_ORDER[a.priority] : 1;
       var pb = PRI_ORDER[b.priority] != null ? PRI_ORDER[b.priority] : 1;
       if (pa !== pb) return pa - pb;
       var da = a.due || '9999-12-31', db = b.due || '9999-12-31';
       if (da !== db) return da < db ? -1 : 1;
-      return (b.created_at || 0) - (a.created_at || 0);
+      return (a.created_at || 0) - (b.created_at || 0);
+    });
+  }
+  function listName(id) {
+    var l = lists.find(function (x) { return x.id === id; });
+    return l ? l.name : null;
+  }
+  function listColor(id) {
+    var l = lists.find(function (x) { return x.id === id; });
+    return l && l.color ? l.color : '#80868b';
+  }
+
+  function metaHtml(t) {
+    var parts = [];
+    if (t.due) {
+      var cls = isOverdue(t) ? 'overdue' : (t.due === todayStr() && !t.done ? 'today' : '');
+      var label = isOverdue(t) ? '已逾期 · ' : (t.due === todayStr() ? '今天截止 · ' : '截止 ');
+      parts.push('<span class="' + cls + '">' + label + esc(t.due) + '</span>');
+    }
+    if (t.repeat) parts.push('<span>↻ ' + REPEAT[t.repeat] + '重复</span>');
+    if (t.remind) parts.push('<span>⏰ 到期提醒</span>');
+    if (!activeList && t.list && listName(t.list)) {
+      parts.push('<span style="color:' + esc(listColor(t.list)) + '">● ' + esc(listName(t.list)) + '</span>');
+    }
+    var subs = childrenOf(t.id);
+    if (subs.length) {
+      var doneSubs = subs.filter(function (s) { return s.done; }).length;
+      parts.push('<span>子任务 ' + doneSubs + '/' + subs.length + '</span>');
+    }
+    return parts.length ? '<div class="meta">' + parts.join('') + '</div>' : '';
+  }
+
+  function taskHtml(t, isSub) {
+    if (t.id === editingId) {
+      return '<div class="task' + (isSub ? ' subtask' : '') + '" data-id="' + esc(t.id) + '">' +
+        '<div class="edit-row">' +
+        '<input type="text" class="e-title" value="' + esc(t.title) + '">' +
+        '<select class="e-priority">' +
+          ['high', 'normal', 'low'].map(function (p) {
+            return '<option value="' + p + '"' + (t.priority === p ? ' selected' : '') + '>' + PRI[p] + '优先级</option>';
+          }).join('') +
+        '</select>' +
+        '<input type="date" class="e-due" value="' + esc(t.due || '') + '">' +
+        '<select class="e-repeat">' +
+          '<option value="">不重复</option>' +
+          Object.keys(REPEAT).map(function (r) {
+            return '<option value="' + r + '"' + (t.repeat === r ? ' selected' : '') + '>' + REPEAT[r] + '</option>';
+          }).join('') +
+        '</select>' +
+        '<select class="e-list"><option value="">无清单</option>' +
+          lists.map(function (l) {
+            return '<option value="' + esc(l.id) + '"' + (t.list === l.id ? ' selected' : '') + '>' + esc(l.name) + '</option>';
+          }).join('') +
+        '</select>' +
+        '<label><input type="checkbox" class="e-remind"' + (t.remind ? ' checked' : '') + '>到期提醒</label>' +
+        '<button class="primary e-save">保存</button><button class="e-cancel">取消</button>' +
+        '</div></div>';
+    }
+    return '<div class="task' + (t.done ? ' done' : '') + (isSub ? ' subtask' : '') + '" data-id="' + esc(t.id) + '"' +
+      (isSub ? '' : ' draggable="true"') + '>' +
+      (isSub ? '' : '<span class="drag-handle" title="拖拽排序">⠿</span>') +
+      '<input type="checkbox" class="toggle"' + (t.done ? ' checked' : '') + '>' +
+      '<div class="main"><div class="t">' + esc(t.title) + '</div>' + metaHtml(t) + '</div>' +
+      '<span class="badge ' + esc(t.priority || 'normal') + '">' + (PRI[t.priority] || '普通') + '</span>' +
+      '<div class="ops">' +
+      (isSub ? '' : '<button class="add-sub">＋子任务</button>') +
+      '<button class="edit">编辑</button><button class="del">删除</button></div>' +
+      '</div>';
+  }
+
+  function renderLists() {
+    var openCount = function (listId) {
+      return tasks.filter(function (t) {
+        return !t.done && !t.parent_id && (listId === undefined || (t.list || null) === listId);
+      }).length;
+    };
+    var html = '<div class="list-item' + (!activeList ? ' active' : '') + '" data-list="">' +
+      '<span class="dot" style="background:#202124"></span>全部任务' +
+      '<span class="cnt">' + openCount(undefined) + '</span></div>';
+    html += lists.slice().sort(function (a, b) { return (a.sort || 0) - (b.sort || 0); }).map(function (l) {
+      return '<div class="list-item' + (activeList === l.id ? ' active' : '') + '" data-list="' + esc(l.id) + '">' +
+        '<span class="dot" style="background:' + esc(l.color || '#80868b') + '"></span>' + esc(l.name) +
+        '<span class="cnt">' + openCount(l.id) + '</span>' +
+        '<button class="del-list" data-del-list="' + esc(l.id) + '" title="删除清单（任务保留）">✕</button></div>';
+    }).join('');
+    $('lists').innerHTML = html;
+    Array.prototype.forEach.call($('lists').querySelectorAll('.list-item'), function (el) {
+      el.onclick = function (e) {
+        if (e.target.hasAttribute('data-del-list')) return;
+        activeList = el.getAttribute('data-list') || null;
+        render();
+      };
+    });
+    Array.prototype.forEach.call($('lists').querySelectorAll('[data-del-list]'), function (btn) {
+      btn.onclick = function () {
+        var id = btn.getAttribute('data-del-list');
+        if (!confirm('删除清单「' + listName(id) + '」？其中任务保留，变为无清单。')) return;
+        req(col('lists') + '/' + encodeURIComponent(id), { method: 'DELETE' }).then(function () {
+          lists = lists.filter(function (l) { return l.id !== id; });
+          if (activeList === id) activeList = null;
+          tasks.forEach(function (t) { if (t.list === id) { t.list = null; save(t); } });
+          render();
+        }).catch(showError);
+      };
     });
   }
 
+  function renderReminders() {
+    var unread = reminders.filter(function (r) { return r && !r.read; });
+    var b = $('reminder-banner');
+    if (!unread.length) { b.style.display = 'none'; return; }
+    b.style.display = 'block';
+    b.innerHTML = '⏰ <b>' + unread.length + ' 个到期提醒</b>：' +
+      unread.slice(0, 5).map(function (r) {
+        return esc(r.title) + '（截止 ' + esc(r.due) + (r.overdue ? '，已逾期' : '') + '）';
+      }).join('；') + (unread.length > 5 ? '…' : '') +
+      '<button id="rem-read">知道了</button>';
+    $('rem-read').onclick = function () {
+      Promise.all(unread.map(function (r) {
+        r.read = true;
+        return req(col('reminders') + '/' + encodeURIComponent(r.id),
+          { method: 'PUT', body: JSON.stringify(r) });
+      })).then(renderReminders).catch(showError);
+    };
+    // Browser notification once per reminder per page session.
+    if (window.Notification && Notification.permission === 'granted') {
+      unread.forEach(function (r) {
+        if (r._notified) return;
+        r._notified = true;
+        try {
+          new Notification('待办到期提醒', {
+            body: r.title + '（截止 ' + r.due + (r.overdue ? '，已逾期' : '') + '）',
+            tag: r.id
+          });
+        } catch (e) { /* notification unsupported in this shell */ }
+      });
+    }
+  }
+
   function render() {
-    var open = tasks.filter(function (t) { return !t.done; }).length;
-    var done = tasks.length - open;
-    var overdue = tasks.filter(isOverdue).length;
-    var dueToday = tasks.filter(function (t) { return !t.done && t.due === todayStr(); }).length;
-    $('sub').textContent = '任务清单 · 数据存底座项目 ' + project;
+    renderLists();
+    renderReminders();
+    var scoped = tasks.filter(function (t) { return !t.parent_id && inActiveList(t); });
+    var open = scoped.filter(function (t) { return !t.done; }).length;
+    var done = scoped.length - open;
+    var overdue = scoped.filter(isOverdue).length;
+    var dueToday = scoped.filter(function (t) { return !t.done && t.due === todayStr(); }).length;
+    $('sub').textContent = '任务清单 · 数据存底座项目 ' + project +
+      (activeList ? ' · 清单「' + listName(activeList) + '」' : '');
     $('stats').innerHTML =
       '<div class="stat"><div class="n">' + open + '</div><div class="l">未完成</div></div>' +
       '<div class="stat"><div class="n">' + dueToday + '</div><div class="l">今天截止</div></div>' +
       '<div class="stat overdue"><div class="n">' + overdue + '</div><div class="l">已逾期</div></div>' +
       '<div class="stat"><div class="n">' + done + '</div><div class="l">已完成</div></div>';
-    $('hint').textContent = tasks.length ? '完成率 ' + Math.round(done / tasks.length * 100) + '%' : '';
+    $('hint').textContent = scoped.length ? '完成率 ' + Math.round(done / scoped.length * 100) + '%' : '';
 
-    var items = visible();
+    if (view === 'cal') { renderCalendar(); return; }
+    var items = topLevel();
     if (!items.length) {
       $('list').innerHTML = '<div class="empty">' +
         (tasks.length ? '这个筛选下没有任务' : '还没有任务<br>在上面输入第一件要做的事') + '</div>';
       return;
     }
     $('list').innerHTML = items.map(function (t) {
-      if (t.id === editingId) {
-        return '<div class="task" data-id="' + esc(t.id) + '">' +
-          '<div class="edit-row">' +
-          '<input type="text" class="e-title" value="' + esc(t.title) + '">' +
-          '<select class="e-priority">' +
-            ['high', 'normal', 'low'].map(function (p) {
-              return '<option value="' + p + '"' + (t.priority === p ? ' selected' : '') + '>' + PRI[p] + '优先级</option>';
-            }).join('') +
-          '</select>' +
-          '<input type="date" class="e-due" value="' + esc(t.due || '') + '">' +
-          '<button class="primary e-save">保存</button><button class="e-cancel">取消</button>' +
-          '</div></div>';
+      var html = taskHtml(t, false);
+      html += childrenOf(t.id).filter(matchesFilter).map(function (s) { return taskHtml(s, true); }).join('');
+      if (subAddFor === t.id) {
+        html += '<form class="sub-add-row" data-parent="' + esc(t.id) + '">' +
+          '<input type="text" class="sub-title" placeholder="子任务标题，回车添加" autocomplete="off">' +
+          '<button type="submit" class="primary">添加</button>' +
+          '<button type="button" class="sub-cancel">取消</button></form>';
       }
-      var dueHtml = '';
-      if (t.due) {
-        var cls = isOverdue(t) ? 'overdue' : (t.due === todayStr() && !t.done ? 'today' : '');
-        var label = isOverdue(t) ? '已逾期 · ' : (t.due === todayStr() ? '今天截止 · ' : '截止 ');
-        dueHtml = '<span class="' + cls + '">' + label + esc(t.due) + '</span>';
-      }
-      return '<div class="task' + (t.done ? ' done' : '') + '" data-id="' + esc(t.id) + '">' +
-        '<input type="checkbox" class="toggle"' + (t.done ? ' checked' : '') + '>' +
-        '<div class="main"><div class="t">' + esc(t.title) + '</div>' +
-        (dueHtml ? '<div class="meta">' + dueHtml + '</div>' : '') + '</div>' +
-        '<span class="badge ' + esc(t.priority || 'normal') + '">' + (PRI[t.priority] || '普通') + '</span>' +
-        '<div class="ops"><button class="edit">编辑</button><button class="del">删除</button></div>' +
-        '</div>';
+      return html;
     }).join('');
+    bindTasks();
+  }
 
+  function completeTask(t, checked) {
+    t.done = checked;
+    t.done_at = checked ? Date.now() : null;
+    var spawned = null;
+    if (checked && t.repeat && !t.parent_id) {
+      spawned = {
+        id: newId('task'), title: t.title, done: false, priority: t.priority,
+        due: nextDue(t.due, t.repeat), repeat: t.repeat, remind: !!t.remind,
+        list: t.list || null, parent_id: null, reminded_for: null,
+        sort: t.sort, created_at: Date.now(), updated_at: Date.now(), done_at: null
+      };
+      tasks.push(spawned);
+    }
+    render();
+    save(t);
+    if (spawned) {
+      save(spawned);
+      var b = $('reminder-banner');
+      b.style.display = 'block';
+      b.innerHTML = '↻ 已生成下期「' + esc(spawned.title) + '」，截止 ' + esc(spawned.due) +
+        '<button id="rem-read">知道了</button>';
+      $('rem-read').onclick = renderReminders;
+    }
+  }
+
+  function bindTasks() {
     Array.prototype.forEach.call($('list').querySelectorAll('.task'), function (el) {
       var id = el.getAttribute('data-id');
       var t = tasks.find(function (x) { return x.id === id; });
+      if (!t) return;
       var toggle = el.querySelector('.toggle');
-      if (toggle) toggle.onchange = function () {
-        t.done = toggle.checked;
-        t.done_at = t.done ? Date.now() : null;
-        render(); save(t);
-      };
+      if (toggle) toggle.onchange = function () { completeTask(t, toggle.checked); };
       var edit = el.querySelector('.edit');
-      if (edit) edit.onclick = function () { editingId = id; render(); el.querySelector('.e-title') && document.querySelector('.e-title').focus(); };
+      if (edit) edit.onclick = function () {
+        editingId = id; render();
+        var inp = document.querySelector('.e-title'); if (inp) inp.focus();
+      };
+      var addSub = el.querySelector('.add-sub');
+      if (addSub) addSub.onclick = function () {
+        subAddFor = subAddFor === id ? null : id; render();
+        var inp = document.querySelector('.sub-title'); if (inp) inp.focus();
+      };
       var del = el.querySelector('.del');
       if (del) del.onclick = function () {
-        api('/' + encodeURIComponent(id), { method: 'DELETE' }).then(function () {
-          tasks = tasks.filter(function (x) { return x.id !== id; });
+        var subs = childrenOf(id);
+        if (subs.length && !confirm('删除任务及其 ' + subs.length + ' 个子任务？')) return;
+        Promise.all([t].concat(subs).map(function (x) {
+          return api('/' + encodeURIComponent(x.id), { method: 'DELETE' });
+        })).then(function () {
+          var gone = {};
+          [t].concat(subs).forEach(function (x) { gone[x.id] = true; });
+          tasks = tasks.filter(function (x) { return !gone[x.id]; });
           clearError(); render();
         }).catch(showError);
       };
@@ -247,33 +571,183 @@
       if (saveBtn) saveBtn.onclick = function () {
         var title = el.querySelector('.e-title').value.trim();
         if (!title) { el.querySelector('.e-title').focus(); return; }
+        var newDue = el.querySelector('.e-due').value || null;
+        if (newDue !== t.due) t.reminded_for = null; // re-arm reminder
         t.title = title;
         t.priority = el.querySelector('.e-priority').value;
-        t.due = el.querySelector('.e-due').value || null;
+        t.due = newDue;
+        t.repeat = el.querySelector('.e-repeat').value || null;
+        t.list = el.querySelector('.e-list').value || null;
+        t.remind = el.querySelector('.e-remind').checked;
         editingId = null; render(); save(t);
       };
       var cancel = el.querySelector('.e-cancel');
       if (cancel) cancel.onclick = function () { editingId = null; render(); };
+
+      // Drag to reorder (top-level tasks only).
+      if (!t.parent_id && el.getAttribute('draggable')) {
+        el.addEventListener('dragstart', function (e) {
+          dragId = id;
+          el.classList.add('dragging');
+          if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', id); }
+        });
+        el.addEventListener('dragend', function () {
+          dragId = null;
+          Array.prototype.forEach.call($('list').querySelectorAll('.drag-over,.dragging'), function (x) {
+            x.classList.remove('drag-over'); x.classList.remove('dragging');
+          });
+        });
+        el.addEventListener('dragover', function (e) {
+          if (!dragId || dragId === id) return;
+          e.preventDefault();
+          el.classList.add('drag-over');
+        });
+        el.addEventListener('dragleave', function () { el.classList.remove('drag-over'); });
+        el.addEventListener('drop', function (e) {
+          e.preventDefault();
+          el.classList.remove('drag-over');
+          if (!dragId || dragId === id) return;
+          var order = topLevel().map(function (x) { return x.id; });
+          var from = order.indexOf(dragId), to = order.indexOf(id);
+          if (from < 0 || to < 0) return;
+          order.splice(to, 0, order.splice(from, 1)[0]);
+          order.forEach(function (tid, i) {
+            var task = tasks.find(function (x) { return x.id === tid; });
+            if (task && task.sort !== i) { task.sort = i; save(task); }
+          });
+          dragId = null;
+          render();
+        });
+      }
+    });
+    Array.prototype.forEach.call($('list').querySelectorAll('.sub-add-row'), function (form) {
+      form.onsubmit = function (e) {
+        e.preventDefault();
+        var parentId = form.getAttribute('data-parent');
+        var parent = tasks.find(function (x) { return x.id === parentId; });
+        var title = form.querySelector('.sub-title').value.trim();
+        if (!title) return;
+        var now = Date.now();
+        var sub = {
+          id: newId('task'), title: title, done: false, priority: 'normal',
+          due: null, repeat: null, remind: false,
+          list: parent ? parent.list : null, parent_id: parentId,
+          sort: childrenOf(parentId).length,
+          created_at: now, updated_at: now, done_at: null
+        };
+        api('/' + encodeURIComponent(sub.id), { method: 'PUT', body: JSON.stringify(sub) })
+          .then(function () { tasks.push(sub); subAddFor = null; clearError(); render(); })
+          .catch(showError);
+      };
+      form.querySelector('.sub-cancel').onclick = function () { subAddFor = null; render(); };
     });
   }
+
+  function renderCalendar() {
+    var now = new Date();
+    if (!calCursor) calCursor = { y: now.getFullYear(), m: now.getMonth() };
+    var y = calCursor.y, m = calCursor.m;
+    var first = new Date(y, m, 1);
+    var startOffset = (first.getDay() + 6) % 7; // Monday first
+    var start = new Date(y, m, 1 - startOffset);
+    var byDue = {};
+    tasks.filter(function (t) { return t.due && inActiveList(t); }).forEach(function (t) {
+      (byDue[t.due] = byDue[t.due] || []).push(t);
+    });
+    var html = '<div class="cal-head">' +
+      '<button id="cal-prev">‹ 上月</button>' +
+      '<span class="ym">' + y + ' 年 ' + (m + 1) + ' 月</span>' +
+      '<button id="cal-next">下月 ›</button>' +
+      '<button id="cal-today">回到本月</button>' +
+      '<span class="hint" style="font-size:12px;color:#80868b">点击日期填入新任务截止日</span></div>';
+    html += '<div class="cal-grid">' +
+      ['一', '二', '三', '四', '五', '六', '日'].map(function (d) {
+        return '<div class="cal-dow">周' + d + '</div>';
+      }).join('');
+    for (var i = 0; i < 42; i++) {
+      var d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i);
+      var ds = fmtDate(d);
+      var dayTasks = (byDue[ds] || []).slice().sort(function (a, b) {
+        return (!!a.done) - (!!b.done);
+      });
+      html += '<div class="cal-cell' + (d.getMonth() !== m ? ' other' : '') +
+        (ds === todayStr() ? ' today' : '') + (ds === calSelected ? ' selected' : '') +
+        '" data-date="' + ds + '"><div class="d">' + d.getDate() + '</div>' +
+        dayTasks.slice(0, 3).map(function (t) {
+          return '<span class="cal-chip' + (t.done ? ' done' : (isOverdue(t) ? ' overdue' : '')) +
+            '" title="' + esc(t.title) + '">' + esc(t.title) + '</span>';
+        }).join('') +
+        (dayTasks.length > 3 ? '<div class="cal-more">+' + (dayTasks.length - 3) + ' 更多</div>' : '') +
+        '</div>';
+    }
+    html += '</div>';
+    $('cal-card').innerHTML = html;
+    $('cal-prev').onclick = function () {
+      calCursor = { y: m === 0 ? y - 1 : y, m: m === 0 ? 11 : m - 1 }; render();
+    };
+    $('cal-next').onclick = function () {
+      calCursor = { y: m === 11 ? y + 1 : y, m: m === 11 ? 0 : m + 1 }; render();
+    };
+    $('cal-today').onclick = function () { calCursor = null; render(); };
+    Array.prototype.forEach.call($('cal-card').querySelectorAll('.cal-cell'), function (cell) {
+      cell.onclick = function () {
+        calSelected = cell.getAttribute('data-date');
+        $('new-due').value = calSelected;
+        render();
+        $('new-title').focus();
+      };
+    });
+  }
+
+  function setView(v) {
+    view = v;
+    $('view-list').className = v === 'list' ? 'active' : '';
+    $('view-cal').className = v === 'cal' ? 'active' : '';
+    $('list-card').style.display = v === 'list' ? '' : 'none';
+    $('cal-card').style.display = v === 'cal' ? '' : 'none';
+    render();
+  }
+  $('view-list').onclick = function () { setView('list'); };
+  $('view-cal').onclick = function () { setView('cal'); };
 
   $('add-form').onsubmit = function (e) {
     e.preventDefault();
     var title = $('new-title').value.trim();
     if (!title) { $('new-title').focus(); return; }
     var now = Date.now();
+    var maxSort = tasks.filter(function (t) { return !t.parent_id; })
+      .reduce(function (acc, t) { return Math.max(acc, t.sort || 0); }, -1);
     var t = {
-      id: 'task-' + now.toString(36) + Math.random().toString(36).slice(2, 7),
-      title: title, done: false, priority: $('new-priority').value,
+      id: newId('task'), title: title, done: false, priority: $('new-priority').value,
       due: $('new-due').value || null,
+      repeat: $('new-repeat').value || null,
+      remind: $('new-remind').checked,
+      list: activeList, parent_id: null, reminded_for: null,
+      sort: maxSort + 1,
       created_at: now, updated_at: now, done_at: null
     };
     api('/' + encodeURIComponent(t.id), { method: 'PUT', body: JSON.stringify(t) })
       .then(function () {
         tasks.push(t); clearError();
         $('new-title').value = ''; $('new-due').value = '';
+        $('new-repeat').value = ''; $('new-remind').checked = false;
         if (filter === 'done' || filter === 'overdue') setFilter('all'); else render();
         $('new-title').focus();
+      }).catch(showError);
+  };
+  $('add-list-form').onsubmit = function (e) {
+    e.preventDefault();
+    var name = $('new-list').value.trim();
+    if (!name) return;
+    var l = {
+      id: newId('list'), name: name,
+      color: LIST_COLORS[lists.length % LIST_COLORS.length],
+      sort: lists.length, created_at: Date.now()
+    };
+    req(col('lists') + '/' + encodeURIComponent(l.id), { method: 'PUT', body: JSON.stringify(l) })
+      .then(function () {
+        lists.push(l); $('new-list').value = '';
+        activeList = l.id; clearError(); render();
       }).catch(showError);
   };
   function setFilter(f) {
@@ -287,20 +761,104 @@
     b.onclick = function () { setFilter(b.getAttribute('data-filter')); };
   });
   $('clear-done').onclick = function () {
-    var done = tasks.filter(function (t) { return t.done; });
+    var done = tasks.filter(function (t) { return t.done && inActiveList(t); });
     if (!done.length) return;
     if (!confirm('清除 ' + done.length + ' 个已完成任务？')) return;
     Promise.all(done.map(function (t) { return api('/' + encodeURIComponent(t.id), { method: 'DELETE' }); }))
       .then(function () {
-        tasks = tasks.filter(function (t) { return !t.done; });
+        var gone = {};
+        done.forEach(function (t) { gone[t.id] = true; });
+        tasks = tasks.filter(function (t) { return !gone[t.id]; });
         clearError(); render();
       }).catch(showError);
   };
 
-  api('').then(function (res) {
-    tasks = (res.documents || []).filter(function (d) { return d && d.id; });
-    render();
-  }).catch(function (e) { showError(e); render(); });
+  // ---- reminder settings ----
+  function notifyState() {
+    var el = $('notify-state');
+    if (!window.Notification) { el.textContent = '当前环境不支持浏览器通知'; return; }
+    el.textContent = { granted: '已开启', denied: '已被拒绝（在浏览器设置里放行）', default: '未开启' }[Notification.permission] || '';
+  }
+  $('settings-btn').onclick = function () {
+    var p = $('settings-panel');
+    p.style.display = p.style.display === 'block' ? 'none' : 'block';
+    notifyState();
+    loadWebhooks();
+  };
+  $('notify-btn').onclick = function () {
+    if (!window.Notification) { notifyState(); return; }
+    Notification.requestPermission().then(function () { notifyState(); renderReminders(); });
+  };
+  $('check-now-btn').onclick = function () {
+    $('check-state').textContent = '检查中…';
+    req('/fn/reminders/check', { method: 'POST', body: '{}' }).then(function (res) {
+      $('check-state').textContent = '本次新生成 ' + (res.fired || 0) + ' 条提醒';
+      clearError();
+      return loadReminders();
+    }).then(render).catch(function (e) {
+      $('check-state').textContent = '';
+      showError(e);
+    });
+  };
+  $('save-email-btn').onclick = function () {
+    settings.reminder_email = $('reminder-email').value.trim() || null;
+    req('/kv/settings', { method: 'PUT', body: JSON.stringify({ value: settings }) })
+      .then(function () { $('email-state').textContent = '已保存'; clearError(); })
+      .catch(showError);
+  };
+  function loadWebhooks() {
+    req('/webhooks').then(function (res) {
+      var subs = (res.webhooks || []).filter(function (w) {
+        return (w.events || []).indexOf('document.created') >= 0;
+      });
+      $('webhook-list').innerHTML = subs.map(function (w) {
+        return '<div class="set-row"><span class="st">已订阅：' + esc(w.url) + '</span>' +
+          '<button data-del-wh="' + esc(w.id) + '">取消订阅</button></div>';
+      }).join('');
+      Array.prototype.forEach.call($('webhook-list').querySelectorAll('[data-del-wh]'), function (btn) {
+        btn.onclick = function () {
+          req('/webhooks/' + encodeURIComponent(btn.getAttribute('data-del-wh')), { method: 'DELETE' })
+            .then(loadWebhooks).catch(showError);
+        };
+      });
+    }).catch(function () { /* webhooks permission not approved yet */ });
+  }
+  $('save-webhook-btn').onclick = function () {
+    var url = $('webhook-url').value.trim();
+    if (!url) { $('webhook-url').focus(); return; }
+    req('/webhooks', {
+      method: 'POST',
+      body: JSON.stringify({ url: url, events: ['document.created'] })
+    }).then(function () {
+      $('webhook-state').textContent = '已订阅（提醒文档创建时推送，接收端按 collection=reminders 过滤）';
+      $('webhook-url').value = '';
+      clearError(); loadWebhooks();
+    }).catch(showError);
+  };
+
+  function loadReminders() {
+    return req(col('reminders')).then(function (res) {
+      reminders = (res.documents || []).filter(function (d) { return d && d.id; });
+    }).catch(function () { reminders = []; });
+  }
+
+  Promise.all([
+    api('').then(function (res) {
+      tasks = (res.documents || []).filter(function (d) { return d && d.id; });
+    }),
+    req(col('lists')).then(function (res) {
+      lists = (res.documents || []).filter(function (d) { return d && d.id; });
+    }).catch(function () { lists = []; }),
+    loadReminders(),
+    req('/kv/settings').then(function (entry) {
+      settings = (entry && entry.value) || {};
+      if (settings.reminder_email) $('reminder-email').value = settings.reminder_email;
+    }).catch(function () { settings = {}; })
+  ]).then(render).catch(function (e) { showError(e); render(); });
+
+  // Pick up reminders fired by the scheduled job while the page
+  // stays open (in-shell banner + browser notification).
+  setInterval(function () { loadReminders().then(renderReminders); }, 60000);
 </script>
 </body>
 </html>

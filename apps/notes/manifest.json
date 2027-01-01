@@ -1,13 +1,1 @@
-{
-  "id": "notes",
-  "name": "笔记",
-  "version": "0.1.0",
-  "description": "Markdown 笔记，自动保存，数据存底座",
-  "entry": "index.html",
-  "static": true,
-  "permissions": [
-    "data.collections"
-  ],
-  "icon": "📝",
-  "color": "#f9ab00"
-}
+{"color":"#f9ab00","description":"Markdown 笔记：标签、文件夹、图片附件、全文搜索、回收站，数据存底座","entry":"index.html","icon":"📝","id":"notes","name":"笔记","permissions":["data.collections","files"],"static":true,"version":"0.2.0"}

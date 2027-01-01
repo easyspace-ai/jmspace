@@ -125,9 +125,7 @@ fn http_post_json(
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
     let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| e.to_string())?;
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
     let (head, body) = raw
         .split_once("\r\n\r\n")
         .ok_or("daemon 返回了无法解析的响应")?;
@@ -234,14 +232,15 @@ fn tool_definitions() -> Value {
                     "key": { "type": "string" },
                     "collection": { "type": "string" },
                     "id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "fork_id": { "type": "string", "description": "读分叉视图（单 key/单文档）" }
                 },
                 "required": ["project"], "additionalProperties": false
             }
         },
         {
             "name": "write_data",
-            "description": "提议写某 project 的数据（kv_put/kv_delete/doc_put/doc_delete）。不会直接落盘：进入待批准队列，用户在 jmspace 设置→MCP 区批准后才生效；批准前 read_data 仍是旧值。",
+            "description": "写某 project 的数据（kv_put/kv_delete/doc_put/doc_delete）到数据分叉：主数据不变，用户在设置→MCP 区或 Console「分叉审查」看 diff 批准后才合并生效，合并后可逐文档 undo。返回 fork_id；后续 write_data 带 fork_id 追加到同一分叉一起审查。read_data 带 fork_id 读分叉视图。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -251,7 +250,8 @@ fn tool_definitions() -> Value {
                     "value": { "description": "kv_put 的值（任意 JSON）" },
                     "collection": { "type": "string" },
                     "id": { "type": "string", "description": "文档 id（或用 document.id）" },
-                    "document": { "type": "object", "description": "doc_put 的文档（JSON 对象）" }
+                    "document": { "type": "object", "description": "doc_put 的文档（JSON 对象）" },
+                    "fork_id": { "type": "string", "description": "追加到已有分叉（上次 write_data 返回）" }
                 },
                 "required": ["project", "op"], "additionalProperties": false
             }
@@ -297,7 +297,10 @@ fn tool_definitions() -> Value {
 }
 
 fn handle(cfg: &Config, msg: &Value) -> Option<Value> {
-    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or_default();
+    let method = msg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let id = msg.get("id").cloned();
     // Notifications (no id) need no response.
     let id = id?;
@@ -321,8 +324,14 @@ fn handle(cfg: &Config, msg: &Value) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             match call_tool(cfg, name, &arguments) {
                 Ok(result) => Ok(json!({
                     "content": [{
@@ -410,7 +419,13 @@ mod tests {
             ]
         );
         // Notification: no response. Unknown method: JSON-RPC error.
-        assert!(handle(&cfg, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+        assert!(
+            handle(
+                &cfg,
+                &json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .is_none()
+        );
         let resp = handle(&cfg, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(resp["error"]["code"], -32601);
     }

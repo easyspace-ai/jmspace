@@ -1,0 +1,1 @@
+{"color":"#4f7cff","description":"{{APP_NAME}}（工程模板：Vite + TypeScript + @jmspace/sdk）","entry":"index.html","icon":"🧩","id":"{{APP_ID}}","name":"{{APP_NAME}}","permissions":["data.kv","data.collections","functions","ai.chat"],"version":"0.1.0"}

@@ -12,17 +12,34 @@ description = "jmspace BaaS daemon: standalone-deployable backend (data API, JS 
 jm-contracts = { path = "../jm-contracts" }
 jm-headless = { path = "../jm-headless" }
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs"] }
+# Stream trait for the realtime SSE body (already in the lockfile
+# via axum; we implement the stream by hand, no combinators).
+futures-core = "0.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 # AI gateway upstream calls (OpenAI-compatible). Blocking client run
 # via spawn_blocking; rustls for cloud endpoints, plain HTTP works
 # for local Ollama.
 ureq = { version = "3", features = ["json"] }
-# JS custom routes/functions sandbox (QuickJS). No loader/fs/net
-# features: function code only sees the injected `base` capability API.
-rquickjs = "0.11"
+# JS custom routes/functions sandbox (QuickJS). Only the module
+# `loader` feature (our own resolver/loader confined to the app's
+# functions/ dir); no fs/net features: function code only sees the
+# injected `base` capability API.
+rquickjs = { version = "0.15", features = ["loader"] }
 # Zip app-package import (deflate entries). Already in the lockfile
 # as a transitive dep; the zip container parsing is our own.
 flate2 = "1"
+# End-user password hashing (argon2id, OWASP parameters; PHC
+# string storage). Salt bytes come from our own /dev/urandom
+# helper, so no rand feature is needed.
+argon2 = "0.5"
+# SMTP STARTTLS / implicit TLS (messaging.rs). Already in the
+# lockfile via ureq's rustls stack; webpki roots for verification.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+# Cron timezone evaluation (tasks.rs): IANA names + DST rules +
+# OS local-timezone detection. jiff replaces chrono/chrono-tz/
+# iana-time-zone (RUSTSEC-2026-0543/0555: unmaintained).
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always", "tz-system"] }
