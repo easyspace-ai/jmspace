@@ -2,7 +2,7 @@
 //   cargo build -p jm-daemon && node packages/sdk/test/integration.mjs
 // Env: JM_DAEMON_BIN overrides the daemon binary path.
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,7 +10,25 @@ import { fileURLToPath } from "node:url";
 import { createClient, JmError } from "../src/index.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const daemonBin = process.env.JM_DAEMON_BIN || join(root, "target/debug/jm-daemon");
+const daemonBin = resolveDaemonBin(root);
+
+// CI builds only --release, local dev usually only debug, and a stale
+// debug binary can sit next to a fresh release one. So: honor
+// JM_DAEMON_BIN, else pick the newest of debug/release that exists.
+function resolveDaemonBin(repoRoot) {
+  if (process.env.JM_DAEMON_BIN) return process.env.JM_DAEMON_BIN;
+  const exe = process.platform === "win32" ? ".exe" : "";
+  const candidates = ["debug", "release"].map((p) =>
+    join(repoRoot, "target", p, `jm-daemon${exe}`));
+  const found = candidates.filter((p) => existsSync(p));
+  if (!found.length) {
+    throw new Error(
+      `jm-daemon binary not found. Run \`cargo build -p jm-daemon\` first, ` +
+      `or set JM_DAEMON_BIN. Looked at: ${candidates.join(", ")}`);
+  }
+  found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  return found[0];
+}
 const PORT = 18797;
 const baseUrl = `http://127.0.0.1:${PORT}`;
 let passed = 0;

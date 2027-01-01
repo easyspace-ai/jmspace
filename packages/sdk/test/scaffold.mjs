@@ -3,7 +3,7 @@
 // injected capability token (the exact path a user takes).
 //   cargo build -p jm-daemon && node packages/sdk/test/scaffold.mjs
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,25 @@ import { createClient } from "../src/index.js";
 
 const sdkDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const root = join(sdkDir, "..", "..");
-const daemonBin = process.env.JM_DAEMON_BIN || join(root, "target/debug/jm-daemon");
+const daemonBin = resolveDaemonBin(root);
+
+// CI builds only --release, local dev usually only debug, and a stale
+// debug binary can sit next to a fresh release one. So: honor
+// JM_DAEMON_BIN, else pick the newest of debug/release that exists.
+function resolveDaemonBin(repoRoot) {
+  if (process.env.JM_DAEMON_BIN) return process.env.JM_DAEMON_BIN;
+  const exe = process.platform === "win32" ? ".exe" : "";
+  const candidates = ["debug", "release"].map((p) =>
+    join(repoRoot, "target", p, `jm-daemon${exe}`));
+  const found = candidates.filter((p) => existsSync(p));
+  if (!found.length) {
+    throw new Error(
+      `jm-daemon binary not found. Run \`cargo build -p jm-daemon\` first, ` +
+      `or set JM_DAEMON_BIN. Looked at: ${candidates.join(", ")}`);
+  }
+  found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  return found[0];
+}
 const PORT = 18798;
 const origin = `http://127.0.0.1:${PORT}`;
 const tmp = mkdtempSync(join(tmpdir(), "jm-scaffold-test-"));
